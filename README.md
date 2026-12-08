@@ -1,6 +1,6 @@
 # Immich machine learning on a Pixel 7 Pro NPU
 
-Runs [Immich's](https://immich.app) remote machine learning server on a Pixel 7 Pro. Everything executes on the Tensor G2 NPU, dropping total processing time from ~4.7s per photo on an old 2-thread laptop CPU down to ~0.7s over Wi-Fi.
+Runs [Immich's](https://immich.app) remote machine learning server on a Pixel 7 Pro. Everything executes on the Tensor G2 NPU, dropping total processing time from ~4.7s per photo on an old laptop (Intel Core i5-8350U, limited to 2 threads) down to ~0.7s over Wi-Fi.
 
 What runs on the NPU:
 - Smart search (`ViT-SO400M-16-SigLIP2-384__webli`) for both image indexing and text queries
@@ -9,7 +9,7 @@ What runs on the NPU:
 
 ## Performance
 
-| Task (end-to-end) | Laptop CPU (2 threads) | Pixel NPU (Wi-Fi) | vs. laptop | vs. Pi 4 (est.) |
+| Task (end-to-end) | i5-8350U laptop (2 threads) | Pixel NPU (Wi-Fi) | vs. laptop | vs. Pi 4 (est.) |
 |---|---|---|---|---|
 | Image indexing | 4210 ms | 415–440 ms | ~10x | ~50–100x |
 | Faces | 265 ms | 122–129 ms | ~2x | ~10–20x |
