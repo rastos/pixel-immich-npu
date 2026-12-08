@@ -1,0 +1,69 @@
+{
+ "raw_keys": {
+  "clip_text": [
+   "clip"
+  ],
+  "faces": [
+   "facial-recognition",
+   "imageHeight",
+   "imageWidth"
+  ],
+  "ocr": [
+   "imageHeight",
+   "imageWidth",
+   "ocr"
+  ]
+ },
+ "shape": {
+  "clip_text": {
+   "clip": "str(14618)",
+   "inner": [
+    "list[1152]",
+    "float"
+   ]
+  },
+  "faces": {
+   "facial-recognition": [
+    "list[11]",
+    {
+     "boundingBox": {
+      "x1": "float",
+      "y1": "float",
+      "x2": "float",
+      "y2": "float"
+     },
+     "embedding": "str(5611)",
+     "score": "float"
+    }
+   ],
+   "imageHeight": "int",
+   "imageWidth": "int",
+   "inner": [
+    "list[512]",
+    "float"
+   ]
+  },
+  "ocr": {
+   "ocr": {
+    "box": [
+     "list[168]",
+     "float"
+    ],
+    "text": [
+     "list[21]",
+     "str(11)"
+    ],
+    "boxScore": [
+     "list[21]",
+     "float"
+    ],
+    "textScore": [
+     "list[21]",
+     "float"
+    ]
+   },
+   "imageHeight": "int",
+   "imageWidth": "int"
+  }
+ }
+}

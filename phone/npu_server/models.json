@@ -1,0 +1,677 @@
+{
+ "version": 1,
+ "models_dir": "models",
+ "cache_dir": "cache",
+ "models": [
+  {
+   "name": "clip_visual",
+   "pieces": [
+    "piece_A_fp32.tflite",
+    "piece_B_fp32.tflite",
+    "piece_C_fp32.tflite",
+    "piece_D_fp32.tflite"
+   ],
+   "input": {
+    "dtype": "f32",
+    "shape": [
+     1,
+     384,
+     384,
+     3
+    ]
+   },
+   "outputs": [
+    {
+     "name": "embedding",
+     "shape": [
+      1,
+      1152
+     ],
+     "tflite_index": 0
+    }
+   ],
+   "canary": {
+    "input": "canary/clip_visual.in",
+    "outputs": [
+     "canary/clip_visual.out0"
+    ],
+    "min_cos": 0.999
+   },
+   "l2": true,
+   "notes": "4 chained pieces (blocks 0-8, 9-17, 18-26, attention pool); the pool output is L2-normalised here"
+  },
+  {
+   "name": "clip_textual",
+   "pieces": [
+    "piece_TA_fp32.tflite",
+    "piece_TB_fp32.tflite",
+    "piece_TC_fp32.tflite"
+   ],
+   "input": {
+    "dtype": "i32",
+    "shape": [
+     1,
+     64
+    ]
+   },
+   "outputs": [
+    {
+     "name": "embedding",
+     "shape": [
+      1,
+      1152
+     ],
+     "tflite_index": 0
+    }
+   ],
+   "canary": {
+    "input": "canary/clip_textual.in",
+    "outputs": [
+     "canary/clip_textual.out0"
+    ],
+    "min_cos": 0.999
+   },
+   "l2": true,
+   "embed": {
+    "table": "text.token_embedding.weight",
+    "rows": 256000,
+    "dim": 1152
+   },
+   "notes": "token ids -> rows of the fp32 token table (mmap) -> [1,8,8,1152] -> 3 chained pieces; output L2-normalised here"
+  },
+  {
+   "name": "face_det",
+   "pieces": [
+    "face_det_fp32.tflite"
+   ],
+   "input": {
+    "dtype": "f32",
+    "shape": [
+     1,
+     640,
+     640,
+     3
+    ]
+   },
+   "outputs": [
+    {
+     "name": "448",
+     "shape": [
+      12800,
+      1
+     ],
+     "tflite_index": 2
+    },
+    {
+     "name": "471",
+     "shape": [
+      3200,
+      1
+     ],
+     "tflite_index": 6
+    },
+    {
+     "name": "494",
+     "shape": [
+      800,
+      1
+     ],
+     "tflite_index": 0
+    },
+    {
+     "name": "451",
+     "shape": [
+      12800,
+      4
+     ],
+     "tflite_index": 5
+    },
+    {
+     "name": "474",
+     "shape": [
+      3200,
+      4
+     ],
+     "tflite_index": 4
+    },
+    {
+     "name": "497",
+     "shape": [
+      800,
+      4
+     ],
+     "tflite_index": 7
+    },
+    {
+     "name": "454",
+     "shape": [
+      12800,
+      10
+     ],
+     "tflite_index": 8
+    },
+    {
+     "name": "477",
+     "shape": [
+      3200,
+      10
+     ],
+     "tflite_index": 1
+    },
+    {
+     "name": "500",
+     "shape": [
+      800,
+      10
+     ],
+     "tflite_index": 3
+    }
+   ],
+   "canary": {
+    "input": "canary/face_det.in",
+    "outputs": [
+     "canary/face_det.out0",
+     "canary/face_det.out1",
+     "canary/face_det.out2",
+     "canary/face_det.out3",
+     "canary/face_det.out4",
+     "canary/face_det.out5",
+     "canary/face_det.out6",
+     "canary/face_det.out7",
+     "canary/face_det.out8"
+    ],
+    "min_cos": 0.999
+   },
+   "notes": "outputs returned in the ONNX order (score 8/16/32, bbox 8/16/32, kps 8/16/32); tflite_index = position of each in the NPU file's output list (matched by shape)"
+  },
+  {
+   "name": "face_rec",
+   "pieces": [
+    "face_rec_fp32.tflite"
+   ],
+   "input": {
+    "dtype": "f32",
+    "shape": [
+     1,
+     112,
+     112,
+     3
+    ]
+   },
+   "outputs": [
+    {
+     "name": "683",
+     "shape": [
+      1,
+      512
+     ],
+     "tflite_index": 0
+    }
+   ],
+   "canary": {
+    "input": "canary/face_rec.in",
+    "outputs": [
+     "canary/face_rec.out0"
+    ],
+    "min_cos": 0.999
+   },
+   "notes": "raw 512-d output as the ONNX model, not normalised"
+  },
+  {
+   "name": "ocr_det_736x736",
+   "pieces": [
+    "ocr_det_736x736.tflite"
+   ],
+   "input": {
+    "dtype": "f32",
+    "shape": [
+     1,
+     736,
+     736,
+     3
+    ]
+   },
+   "outputs": [
+    {
+     "name": "fetch_name_0",
+     "shape": [
+      1,
+      1,
+      736,
+      736
+     ],
+     "tflite_index": 0
+    }
+   ],
+   "canary": {
+    "input": "canary/ocr_det_736x736.in",
+    "outputs": [
+     "canary/ocr_det_736x736.out0"
+    ],
+    "min_cos": 0.999
+   },
+   "notes": "NPU output is [1,H,W,1]; one channel, so the bytes equal the ONNX [1,1,H,W] probability map"
+  },
+  {
+   "name": "ocr_det_992x736",
+   "pieces": [
+    "ocr_det_992x736.tflite"
+   ],
+   "input": {
+    "dtype": "f32",
+    "shape": [
+     1,
+     992,
+     736,
+     3
+    ]
+   },
+   "outputs": [
+    {
+     "name": "fetch_name_0",
+     "shape": [
+      1,
+      1,
+      992,
+      736
+     ],
+     "tflite_index": 0
+    }
+   ],
+   "canary": {
+    "input": "canary/ocr_det_992x736.in",
+    "outputs": [
+     "canary/ocr_det_992x736.out0"
+    ],
+    "min_cos": 0.999
+   },
+   "notes": "NPU output is [1,H,W,1]; one channel, so the bytes equal the ONNX [1,1,H,W] probability map"
+  },
+  {
+   "name": "ocr_det_1120x736",
+   "pieces": [
+    "ocr_det_1120x736.tflite"
+   ],
+   "input": {
+    "dtype": "f32",
+    "shape": [
+     1,
+     1120,
+     736,
+     3
+    ]
+   },
+   "outputs": [
+    {
+     "name": "fetch_name_0",
+     "shape": [
+      1,
+      1,
+      1120,
+      736
+     ],
+     "tflite_index": 0
+    }
+   ],
+   "canary": {
+    "input": "canary/ocr_det_1120x736.in",
+    "outputs": [
+     "canary/ocr_det_1120x736.out0"
+    ],
+    "min_cos": 0.999
+   },
+   "notes": "NPU output is [1,H,W,1]; one channel, so the bytes equal the ONNX [1,1,H,W] probability map"
+  },
+  {
+   "name": "ocr_det_1472x736",
+   "pieces": [
+    "ocr_det_1472x736.tflite"
+   ],
+   "input": {
+    "dtype": "f32",
+    "shape": [
+     1,
+     1472,
+     736,
+     3
+    ]
+   },
+   "outputs": [
+    {
+     "name": "fetch_name_0",
+     "shape": [
+      1,
+      1,
+      1472,
+      736
+     ],
+     "tflite_index": 0
+    }
+   ],
+   "canary": {
+    "input": "canary/ocr_det_1472x736.in",
+    "outputs": [
+     "canary/ocr_det_1472x736.out0"
+    ],
+    "min_cos": 0.999
+   },
+   "notes": "NPU output is [1,H,W,1]; one channel, so the bytes equal the ONNX [1,1,H,W] probability map"
+  },
+  {
+   "name": "ocr_det_736x992",
+   "pieces": [
+    "ocr_det_736x992.tflite"
+   ],
+   "input": {
+    "dtype": "f32",
+    "shape": [
+     1,
+     736,
+     992,
+     3
+    ]
+   },
+   "outputs": [
+    {
+     "name": "fetch_name_0",
+     "shape": [
+      1,
+      1,
+      736,
+      992
+     ],
+     "tflite_index": 0
+    }
+   ],
+   "canary": {
+    "input": "canary/ocr_det_736x992.in",
+    "outputs": [
+     "canary/ocr_det_736x992.out0"
+    ],
+    "min_cos": 0.999
+   },
+   "notes": "NPU output is [1,H,W,1]; one channel, so the bytes equal the ONNX [1,1,H,W] probability map"
+  },
+  {
+   "name": "ocr_det_736x1120",
+   "pieces": [
+    "ocr_det_736x1120.tflite"
+   ],
+   "input": {
+    "dtype": "f32",
+    "shape": [
+     1,
+     736,
+     1120,
+     3
+    ]
+   },
+   "outputs": [
+    {
+     "name": "fetch_name_0",
+     "shape": [
+      1,
+      1,
+      736,
+      1120
+     ],
+     "tflite_index": 0
+    }
+   ],
+   "canary": {
+    "input": "canary/ocr_det_736x1120.in",
+    "outputs": [
+     "canary/ocr_det_736x1120.out0"
+    ],
+    "min_cos": 0.999
+   },
+   "notes": "NPU output is [1,H,W,1]; one channel, so the bytes equal the ONNX [1,1,H,W] probability map"
+  },
+  {
+   "name": "ocr_det_736x1472",
+   "pieces": [
+    "ocr_det_736x1472.tflite"
+   ],
+   "input": {
+    "dtype": "f32",
+    "shape": [
+     1,
+     736,
+     1472,
+     3
+    ]
+   },
+   "outputs": [
+    {
+     "name": "fetch_name_0",
+     "shape": [
+      1,
+      1,
+      736,
+      1472
+     ],
+     "tflite_index": 0
+    }
+   ],
+   "canary": {
+    "input": "canary/ocr_det_736x1472.in",
+    "outputs": [
+     "canary/ocr_det_736x1472.out0"
+    ],
+    "min_cos": 0.999
+   },
+   "notes": "NPU output is [1,H,W,1]; one channel, so the bytes equal the ONNX [1,1,H,W] probability map"
+  },
+  {
+   "name": "ocr_rec_224",
+   "pieces": [
+    "ocr_rec_224.tflite"
+   ],
+   "input": {
+    "dtype": "f32",
+    "shape": [
+     1,
+     48,
+     224,
+     3
+    ]
+   },
+   "outputs": [
+    {
+     "name": "fetch_name_0",
+     "shape": [
+      1,
+      28,
+      18385
+     ],
+     "tflite_index": 0,
+     "transpose_ct": true
+    }
+   ],
+   "canary": {
+    "input": "canary/ocr_rec_224.in",
+    "outputs": [
+     "canary/ocr_rec_224.out0"
+    ],
+    "min_cos": 0.999
+   },
+   "notes": "logits (no softmax). NPU output is [1,18385,T]; transposed to [1,T,18385] = the ONNX layout. The ONNX model's own output is softmax of this"
+  },
+  {
+   "name": "ocr_rec_320",
+   "pieces": [
+    "ocr_rec_320.tflite"
+   ],
+   "input": {
+    "dtype": "f32",
+    "shape": [
+     1,
+     48,
+     320,
+     3
+    ]
+   },
+   "outputs": [
+    {
+     "name": "fetch_name_0",
+     "shape": [
+      1,
+      40,
+      18385
+     ],
+     "tflite_index": 0,
+     "transpose_ct": true
+    }
+   ],
+   "canary": {
+    "input": "canary/ocr_rec_320.in",
+    "outputs": [
+     "canary/ocr_rec_320.out0"
+    ],
+    "min_cos": 0.999
+   },
+   "notes": "logits (no softmax). NPU output is [1,18385,T]; transposed to [1,T,18385] = the ONNX layout. The ONNX model's own output is softmax of this"
+  },
+  {
+   "name": "ocr_rec_448",
+   "pieces": [
+    "ocr_rec_448.tflite"
+   ],
+   "input": {
+    "dtype": "f32",
+    "shape": [
+     1,
+     48,
+     448,
+     3
+    ]
+   },
+   "outputs": [
+    {
+     "name": "fetch_name_0",
+     "shape": [
+      1,
+      56,
+      18385
+     ],
+     "tflite_index": 0,
+     "transpose_ct": true
+    }
+   ],
+   "canary": {
+    "input": "canary/ocr_rec_448.in",
+    "outputs": [
+     "canary/ocr_rec_448.out0"
+    ],
+    "min_cos": 0.999
+   },
+   "notes": "logits (no softmax). NPU output is [1,18385,T]; transposed to [1,T,18385] = the ONNX layout. The ONNX model's own output is softmax of this"
+  },
+  {
+   "name": "ocr_rec_640",
+   "pieces": [
+    "ocr_rec_640.tflite"
+   ],
+   "input": {
+    "dtype": "f32",
+    "shape": [
+     1,
+     48,
+     640,
+     3
+    ]
+   },
+   "outputs": [
+    {
+     "name": "fetch_name_0",
+     "shape": [
+      1,
+      80,
+      18385
+     ],
+     "tflite_index": 0,
+     "transpose_ct": true
+    }
+   ],
+   "canary": {
+    "input": "canary/ocr_rec_640.in",
+    "outputs": [
+     "canary/ocr_rec_640.out0"
+    ],
+    "min_cos": 0.999
+   },
+   "notes": "logits (no softmax). NPU output is [1,18385,T]; transposed to [1,T,18385] = the ONNX layout. The ONNX model's own output is softmax of this"
+  },
+  {
+   "name": "ocr_rec_960",
+   "pieces": [
+    "ocr_rec_960.tflite"
+   ],
+   "input": {
+    "dtype": "f32",
+    "shape": [
+     1,
+     48,
+     960,
+     3
+    ]
+   },
+   "outputs": [
+    {
+     "name": "fetch_name_0",
+     "shape": [
+      1,
+      120,
+      18385
+     ],
+     "tflite_index": 0,
+     "transpose_ct": true
+    }
+   ],
+   "canary": {
+    "input": "canary/ocr_rec_960.in",
+    "outputs": [
+     "canary/ocr_rec_960.out0"
+    ],
+    "min_cos": 0.999
+   },
+   "notes": "logits (no softmax). NPU output is [1,18385,T]; transposed to [1,T,18385] = the ONNX layout. The ONNX model's own output is softmax of this"
+  },
+  {
+   "name": "ocr_rec_1280",
+   "pieces": [
+    "ocr_rec_1280.tflite"
+   ],
+   "input": {
+    "dtype": "f32",
+    "shape": [
+     1,
+     48,
+     1280,
+     3
+    ]
+   },
+   "outputs": [
+    {
+     "name": "fetch_name_0",
+     "shape": [
+      1,
+      160,
+      18385
+     ],
+     "tflite_index": 0,
+     "transpose_ct": true
+    }
+   ],
+   "canary": {
+    "input": "canary/ocr_rec_1280.in",
+    "outputs": [
+     "canary/ocr_rec_1280.out0"
+    ],
+    "min_cos": 0.999
+   },
+   "notes": "logits (no softmax). NPU output is [1,18385,T]; transposed to [1,T,18385] = the ONNX layout. The ONNX model's own output is softmax of this"
+  }
+ ],
+ "notes": "outputs are in the original ONNX order and layout; tflite_index maps each to the NPU file's output tensor; transpose_ct: [1,C,T] -> [1,T,C]"
+}

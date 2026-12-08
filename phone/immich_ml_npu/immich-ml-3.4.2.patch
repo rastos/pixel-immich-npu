@@ -1,0 +1,159 @@
+diff --git a/immich_ml/main.py b/immich_ml/main.py
+index 68c7e01..a73f2a1 100644
+--- a/immich_ml/main.py
++++ b/immich_ml/main.py
+@@ -20,11 +20,13 @@ from starlette.formparsers import MultiPartParser
+ from immich_ml import allocator
+ from immich_ml.models.base import InferenceModel
+ from immich_ml.models.transforms import decode_pil
++from immich_ml.sessions import npu
+ from immich_ml.sessions.ort import flush_denormals
+ 
+ from .config import PreloadModelData, log, settings
+ from .models.base import InferenceEntry
+ from .models.cache import ModelCache
++from . import status
+ from .pipeline import Clip, FacialRecognition, Ocr, PipelineRequest, Slot
+ from .schemas import (
+     FaceDetectionOptions,
+@@ -150,6 +152,7 @@ def get_entries(entries: str = Form()) -> list[InferenceEntry[Any]]:
+ 
+ 
+ app = FastAPI(lifespan=lifespan)
++app.include_router(status.router)
+ 
+ 
+ @app.get("/")
+@@ -159,10 +162,12 @@ async def root() -> ORJSONResponse:
+ 
+ @app.get("/ping")
+ def ping() -> PlainTextResponse:
++    if npu.enabled and not (state := npu.health()).ok:
++        return PlainTextResponse(f"NPU not ready: {state.reason}", status_code=503)
+     return PlainTextResponse("pong")
+ 
+ 
+-@app.post("/predict", dependencies=[Depends(update_state)])
++@app.post("/predict", dependencies=[Depends(update_state), Depends(status.tracker(get_entries))])
+ async def predict(
+     entries: list[InferenceEntry[Any]] = Depends(get_entries),
+     image: bytes | None = File(default=None),
+@@ -230,7 +235,7 @@ async def attempt[O: Options, R](
+         try:
+             return func()
+         except FileNotFoundError as e:
+-            if model.model_format == ModelFormat.ONNX:
++            if model.model_format in (ModelFormat.ONNX, ModelFormat.NPU):  # the NPU has no other engine to turn to
+                 raise e
+             log.warning(
+                 f"{model.model_format.upper()} is available, but model '{model.model_name}' does not support it.",
+diff --git a/immich_ml/models/base.py b/immich_ml/models/base.py
+index 66dc102..1754003 100644
+--- a/immich_ml/models/base.py
++++ b/immich_ml/models/base.py
+@@ -11,6 +11,7 @@ from typing import Any, ClassVar, Self
+ from huggingface_hub import snapshot_download
+ 
+ import immich_ml.sessions.ann.loader
++import immich_ml.sessions.npu as npu
+ import immich_ml.sessions.rknn as rknn
+ from immich_ml.sessions.ort import OrtSession
+ 
+@@ -61,6 +62,8 @@ class InferenceModel[O: Options](ABC):
+         return cls(model_name)
+ 
+     def download(self) -> None:
++        if self.model_format == ModelFormat.NPU:
++            return npu.download(self)  # refuses a model the NPU does not have, and fetches no weights
+         if self.cached:
+             return
+         model_type = self.model_type.replace("-", " ")
+@@ -108,6 +111,8 @@ class InferenceModel[O: Options](ABC):
+         return self._make_session()
+ 
+     def clear_cache(self) -> None:
++        if self.model_format == ModelFormat.NPU:
++            return  # nothing here to repair, and the NPU's files are not re-downloaded from a repository
+         if not self.cache_dir.exists():
+             log.warning(
+                 f"Attempted to clear cache for model '{self.model_name}', but cache directory does not exist",
+@@ -137,6 +142,8 @@ class InferenceModel[O: Options](ABC):
+                 return OrtSession(self.model_path, self.shape_policy, threads=self.threads)
+             case ModelFormat.RKNN:
+                 return rknn.RknnSession(self.model_path)
++            case ModelFormat.NPU:
++                return npu.NpuSession(self.model_name, self.identity)
+ 
+     @property
+     def model_dir(self) -> Path:
+@@ -184,6 +191,8 @@ class InferenceModel[O: Options](ABC):
+ 
+     @property
+     def _model_format_default(self) -> ModelFormat:
++        if npu.enabled:
++            return ModelFormat.NPU
+         if rknn.is_available:
+             return ModelFormat.RKNN
+         elif immich_ml.sessions.ann.loader.is_available and settings.ann:
+diff --git a/immich_ml/models/ocr/detection.py b/immich_ml/models/ocr/detection.py
+index 5c93210..372ed12 100644
+--- a/immich_ml/models/ocr/detection.py
++++ b/immich_ml/models/ocr/detection.py
+@@ -82,13 +82,17 @@ class TextDetector(TextModel[TextDetectionOptions]):
+             return session, image, content
+         # reverse plane order gets the BGR swap and the CHW transpose for free
+         out = np.empty((1, 3, height, width), dtype=np.float32)
+-        if canvas != content:  # -1.0 is what the graph would have made of a black pixel
++        edge = getattr(session, "edge_pad", False)  # the NPU's fixed canvas: no strip the image does not continue into
++        if canvas != content and not edge:  # -1.0 is what the graph would have made of a black pixel
+             out[0, :, content_h:] = -1.0
+             out[0, :, :content_h, content_w:] = -1.0
+         for channel in range(3):
+             plane = out[0, 2 - channel, :content_h, :content_w]
+             np.multiply(array[:, :, channel], self.scale, out=plane)
+             plane -= 1.0
++        if canvas != content and edge:
++            out[0, :, content_h:, :content_w] = out[0, :, content_h - 1 : content_h, :content_w]
++            out[0, :, :, content_w:] = out[0, :, :, content_w - 1 : content_w]
+         return session, out, content
+ 
+     @staticmethod
+diff --git a/immich_ml/models/ocr/legacy.py b/immich_ml/models/ocr/legacy.py
+index 61a74ba..cb89a0c 100644
+--- a/immich_ml/models/ocr/legacy.py
++++ b/immich_ml/models/ocr/legacy.py
+@@ -1,6 +1,7 @@
+ from immich_ml.config import log, settings
+ from immich_ml.models.base import InferenceModel
+ from immich_ml.schemas import ModelFormat, ModelSource, ModelType, Options
++from immich_ml.sessions import npu
+ 
+ 
+ # TODO: Remove once everything uses the new model graphs
+@@ -9,11 +10,11 @@ class TextModel[O: Options](InferenceModel[O]):
+ 
+     @property
+     def _model_format_default(self) -> ModelFormat:
+-        # the older exports come in no other format
+-        return ModelFormat.ONNX if settings.legacy_models else super()._model_format_default
++        # the older exports come in no other format; the NPU service has its own
++        return ModelFormat.ONNX if settings.legacy_models and not npu.enabled else super()._model_format_default
+ 
+     def download(self) -> None:
+-        if not settings.legacy_models or self.cached:
++        if self.model_format == ModelFormat.NPU or not settings.legacy_models or self.cached:
+             return super().download()
+         # here, as only an install still on the older exports has a use for it
+         from rapidocr.inference_engine.base import FileInfo, InferSession
+diff --git a/immich_ml/schemas.py b/immich_ml/schemas.py
+index 2364d7c..b4963f2 100644
+--- a/immich_ml/schemas.py
++++ b/immich_ml/schemas.py
+@@ -35,6 +35,7 @@ class ModelType(StrEnum):
+ 
+ class ModelFormat(StrEnum):
+     ARMNN = "armnn"
++    NPU = "npu"
+     ONNX = "onnx"
+     RKNN = "rknn"
+ 

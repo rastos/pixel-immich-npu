@@ -1,0 +1,7 @@
+work/
+__pycache__/
+.pytest_cache/
+.venv/
+*.tflite
+*.onnx
+*.env.local
