@@ -44,6 +44,16 @@ Immich -> phone:3003 -> Immich ML 3.4.2 (patched, Debian in proot)
 - **Strict NPU-only execution:** Models never fall back to the phone's CPU. If the NPU hangs or errors out, `/ping` fails so Immich cleanly routes requests to the next ML server in your list.
 - **Monitoring:** Hit `/status` to see incoming requests from Immich.
 
+## Versions
+
+| Part | Version |
+|---|---|
+| Immich server | 3.4.2 (`ghcr.io/immich-app/immich-server:v3.4.2`) |
+| ML container on the laptop (comparison baseline) | 3.4.2, CPU (`ghcr.io/immich-app/immich-machine-learning:v3.4.2`) |
+| ML service on the phone | Immich ML 3.4.2 from source, patched, in Debian trixie (proot, not Docker) |
+
+Other Immich versions are untested. After an Immich update, the phone's patch may need porting (see [AGENTS.md](AGENTS.md)).
+
 ## Setup
 
 Check out [AGENTS.md](AGENTS.md) for setup instructions, or just hand that file to your coding agent. *(Note: I haven't done a clean-slate rebuild and install from scratch yet, so expect some rough edges.)*
