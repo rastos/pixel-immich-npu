@@ -8,7 +8,8 @@
 //
 // Rules implemented here:
 //   * no inference on the CPU: every model must print "Replacing N out of N node(s) with delegate" (checked, else exit 2)
-//   * one NPU run at a time (queue); one thread per connection, which also prepares the picture and reads and checks the result
+//   * one NPU run at a time (queue); one thread per connection, which also prepares the picture and reads and checks the result, and may put
+//     the input in the model's tensor before its turn.  The worker takes the first job whose model has no unread result; a typed search goes first
 //   * known-input check of every model at start and hourly when idle: cosine >= min_cos against the stored output, else exit 1
 //   * any NNAPI error, or a run longer than 10 s: exit 1 at once, never retried in-process
 //   * refuses to start / aborts the load if MemAvailable < floor (default 1200 MB)
@@ -17,6 +18,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -281,6 +283,10 @@ struct Canary {
   std::vector<uint8_t> in;
   std::vector<std::vector<float>> out;
 };
+// the job queue: the worker takes the first job whose model is not holding a result; a release wakes it
+struct Job;
+static std::mutex g_q_mu;
+static std::condition_variable g_q_cv;
 struct Model {
   std::string name;
   std::vector<Piece> pieces;
@@ -296,14 +302,27 @@ struct Model {
   // The result of a run stays in the model's own memory until it is read, so the model must not run again before that; others may.
   std::mutex result_mu;
   std::condition_variable result_cv;
-  bool result_unread = false;
+  std::atomic<bool> result_unread{false};
   void hold() { std::lock_guard<std::mutex> l(result_mu); result_unread = true; }
-  void release() { { std::lock_guard<std::mutex> l(result_mu); result_unread = false; } result_cv.notify_one(); }
+  void release() {
+    { std::lock_guard<std::mutex> l(result_mu); result_unread = false; }
+    result_cv.notify_one();
+    { std::lock_guard<std::mutex> l(g_q_mu); }  // not between the worker's look at the queue and its wait
+    g_q_cv.notify_one();
+  }
   void wait_read() { std::unique_lock<std::mutex> l(result_mu); result_cv.wait(l, [&] { return !result_unread; }); }
+  // The input tensor of the first piece may be filled by a connection's thread before the job's turn (`precopy`), so the NPU does not wait for
+  // the copy.  slot_job: the job whose input is in it and has not run; slot_copying: a thread is writing it; slot_running: the worker uses it.
+  std::mutex slot_mu;
+  std::condition_variable slot_cv;
+  Job* slot_job = nullptr;
+  bool slot_copying = false, slot_running = false;
+  std::atomic<int> queued{0};  // jobs of the model in the queue: with one ahead, a copy for the next would be dropped
   double load_ms = 0;
   long mem_after_mb = 0;
 };
 static std::vector<std::unique_ptr<Model>> g_models;
+
 static std::map<std::string, Model*> g_by_name;
 static std::atomic<bool> g_ready{false};
 static std::string g_not_ready_reason = "starting";
@@ -457,12 +476,12 @@ struct RunResult {
   std::string err;  // non-empty: request error (not fatal)
   double ms = 0;
 };
-// executes on the worker (or loading) thread only
+// executes on the worker (or loading) thread only; pre: the input is in the first piece's tensor already (slot_take)
 // test-only options (off by default, announced loudly at start): fake delay / fake NaN in normal requests of one model, wrong canary reference, short canary interval
 static std::string g_test_delay_model, g_test_nan_model, g_test_badref_model;
 static std::atomic<bool> g_test_armed{false};  // set after READY so the start-up canaries are not touched
 static bool ctc_best(const float* x, int64_t C, int64_t T, int32_t* index, float* share);
-static void run_model(Model& m, const uint8_t* in, size_t in_len, RunResult& r, bool is_canary = false) {
+static void run_model(Model& m, const uint8_t* in, size_t in_len, RunResult& r, bool is_canary = false, bool pre = false) {
   static thread_local std::vector<float> emb;
   const void* cur = in;
   if (m.embed) {
@@ -482,7 +501,7 @@ static void run_model(Model& m, const uint8_t* in, size_t in_len, RunResult& r, 
   g_run_start_ns = mono_ns();
   for (size_t k = 0; k < m.pieces.size(); k++) {
     Piece& p = m.pieces[k];
-    memcpy(TfLiteTensorData(TfLiteInterpreterGetInputTensor(p.it, 0)), cur, p.in_bytes);
+    if (!(pre && k == 0)) memcpy(TfLiteTensorData(TfLiteInterpreterGetInputTensor(p.it, 0)), cur, p.in_bytes);  // `pre`: already there
     if (TfLiteInterpreterInvoke(p.it) != kTfLiteOk) die(1, "NNAPI invoke failed in %s (%s)", m.name.c_str(), p.name.c_str());
     cur = TfLiteTensorData(TfLiteInterpreterGetOutputTensor(p.it, 0));
   }
@@ -642,10 +661,14 @@ static double cosine(const float* a, const float* b, size_t n) {
   return ab / sqrt(aa * bb);
 }
 // returns the worst cosine over the outputs; exits 1 when below min_cos
+static bool slot_take(Model& m, Job* j);
+static void slot_done(Model& m);
 static double check_canary(Model& m, const char* when) {
   RunResult r;
   m.wait_read();
+  slot_take(m, nullptr);
   run_model(m, m.canary.in.data(), m.canary.in.size(), r, true);
+  slot_done(m);
   OutLayout L = out_layout(m, false);
   std::vector<uint8_t> out(L.total);
   if (r.err.empty()) read_result(m, out.data(), L, true);
@@ -673,11 +696,64 @@ struct Job {
   std::condition_variable cv;
   bool done = false;
 };
-static std::mutex g_q_mu;
-static std::condition_variable g_q_cv;
+// On the connection's thread, before the job is queued: put the input in the tensor if nothing else uses it.  Only a copy: the job keeps
+// its buffer, and runs from that if another run of the model comes first (`slot_take`).
+static void precopy(Job& j) {
+  Model& m = *j.m;
+  if (m.embed || j.in_len != m.pieces[0].in_bytes || m.queued > 0) return;
+  {
+    std::lock_guard<std::mutex> l(m.slot_mu);
+    if (m.slot_job || m.slot_copying || m.slot_running) return;
+    m.slot_copying = true;
+  }
+  memcpy(TfLiteTensorData(TfLiteInterpreterGetInputTensor(m.pieces[0].it, 0)), j.in.data(), m.pieces[0].in_bytes);
+  {
+    std::lock_guard<std::mutex> l(m.slot_mu);
+    m.slot_copying = false;
+    m.slot_job = &j;
+  }
+  m.slot_cv.notify_all();
+}
+// The worker, before a run of `m` (j = null: a known-input check): true if j's input is in the tensor.  Whatever else is in it is dropped.
+static bool slot_take(Model& m, Job* j) {
+  std::unique_lock<std::mutex> l(m.slot_mu);
+  m.slot_cv.wait(l, [&] { return !m.slot_copying; });
+  bool pre = j && m.slot_job == j;
+  m.slot_job = nullptr;
+  m.slot_running = true;
+  return pre;
+}
+static void slot_done(Model& m) {
+  std::lock_guard<std::mutex> l(m.slot_mu);
+  m.slot_running = false;
+}
 static std::deque<Job*> g_q;
 static double g_last_canary_ms = 0;
 
+// The first job whose model is not holding a result that is still to be read: one that is would make the NPU wait for a reader while a job
+// of another model is ready.  Jobs of one model keep their order.  Under g_q_mu.
+// A typed search (a person waits for it) is queued ahead of the other jobs, behind at most 4 typed ones that are ahead of it already, and
+// is passed over by a job that has waited more than a second, so a flood of them starves nothing.
+static bool is_typed(const Job* j) { return j->m->name == "clip_textual"; }
+static std::deque<Job*>::iterator runnable() {
+  auto ready = [](Job* j) { return !j->m->result_unread; };
+  auto at = std::find_if(g_q.begin(), g_q.end(), ready);
+  if (at != g_q.end() && is_typed(*at)) {
+    auto old = at;
+    for (auto it = at; it != g_q.end(); ++it)
+      if (ready(*it) && (*it)->queued_ms < (*old)->queued_ms) old = it;
+    if (now_ms() - (*old)->queued_ms > 1000) return old;
+  }
+  return at;
+}
+static void enqueue(Job* j) {  // under g_q_mu
+  auto at = g_q.end();
+  if (is_typed(j)) {
+    at = g_q.begin();
+    for (int n = 0; n < 4 && at != g_q.end() && is_typed(*at); n++) ++at;
+  }
+  g_q.insert(at, j);
+}
 static double g_canary_interval_s = 3600;  // normally one hour; shortened only by --test-canary-interval
 static void worker() {
   size_t next = 0;           // next model of the running check cycle
@@ -688,11 +764,9 @@ static void worker() {
     Job* j = nullptr;
     if (!(cycle && !just_checked)) {  // a due check goes first, then one job, then the next model: requests wait for at most one model's check
       std::unique_lock<std::mutex> l(g_q_mu);
-      if (cycle) { if (!g_q.empty()) { j = g_q.front(); g_q.pop_front(); } }
-      else {
-        g_q_cv.wait_for(l, std::chrono::seconds(2), [] { return !g_q.empty(); });
-        if (!g_q.empty()) { j = g_q.front(); g_q.pop_front(); }
-      }
+      if (!cycle) g_q_cv.wait_for(l, std::chrono::seconds(2), [] { return runnable() != g_q.end(); });
+      auto at = runnable();
+      if (at != g_q.end()) { j = *at; j->m->queued--; g_q.erase(at); }
     }
     if (!j) {
       if (cycle) {
@@ -709,7 +783,9 @@ static void worker() {
     just_checked = false;
     j->m->wait_read();
     j->wait_ms = now_ms() - j->queued_ms;
-    run_model(*j->m, j->in.data(), j->in_len, j->res);
+    bool pre = slot_take(*j->m, j);
+    run_model(*j->m, j->in.data(), j->in_len, j->res, false, pre);
+    slot_done(*j->m);
     if (j->res.err.empty()) j->m->hold();  // until the connection's thread has read it
     {
       std::lock_guard<std::mutex> l(j->mu);
@@ -763,10 +839,12 @@ static bool write_full(int fd, const void* buf, size_t n) {
 }
 // outputs: where each one is (`base` + L.off) and how long; in_shm: they are in the shared memory, so the header says where and no bytes follow
 static bool respond(int fd, bool ok, const std::string& err, double ms, const std::vector<OutSpec>* specs, const OutLayout* L = nullptr, const uint8_t* base = nullptr,
-                    bool in_shm = false, double wait_ms = 0) {
+                    bool in_shm = false, double wait_ms = 0, double at_ms = -1) {
   std::string h = fmt("{\"ok\":%s,\"error\":", ok ? "true" : "false");
   h += err.empty() ? "null" : "\"" + jesc(err) + "\"";
-  h += fmt(",\"ms\":%.3f,\"wait_ms\":%.3f,\"outputs\":[", ms, wait_ms);
+  h += fmt(",\"ms\":%.3f,\"wait_ms\":%.3f", ms, wait_ms);
+  if (at_ms >= 0) h += fmt(",\"at_ms\":%.3f", at_ms);  // when the job joined the queue, on this machine's monotonic clock
+  h += ",\"outputs\":[";
   if (specs)
     for (size_t i = 0; i < specs->size(); i++) {
       h += fmt("%s{\"name\":\"%s\",\"shape\":%s,\"dtype\":\"%s\"", i ? "," : "", jesc((*specs)[i].name).c_str(), shape_str((*specs)[i].shape).c_str(), (*specs)[i].dtype);
@@ -835,6 +913,9 @@ static std::atomic<int> g_conns{0};
 
 static void handle_conn(int fd) {
   g_conns++;
+  // Less priority than the worker: a connection's thread woken at the end of a run (to read the result) took the core from the worker and
+  // delayed the next run by 2% of the time; measured: gap between runs 2.3% -> 0.1%, every nice value from 5 to 19 closes it, 5 only partly.
+  setpriority(PRIO_PROCESS, gettid(), 10);
   uint8_t* shm = nullptr;  // the memory file of this connection, once the client has passed one
   size_t shm_size = 0;
   for (;;) {
@@ -984,10 +1065,12 @@ static void handle_conn(int fd) {
     job.m = m;
     job.in = std::move(in);
     job.in_len = in_len;
+    precopy(job);
     job.queued_ms = now_ms();
     {
       std::lock_guard<std::mutex> l(g_q_mu);
-      g_q.push_back(&job);
+      enqueue(&job);
+      m->queued++;
     }
     g_q_cv.notify_one();
     {
@@ -1005,7 +1088,7 @@ static void handle_conn(int fd) {
       if (!to_shm) { out = PooledBuf(L.total); dst = out.data(); }
       read_result(*m, dst, L, false, ctc);
       m->release();
-      ok = respond(fd, true, "", job.res.ms, ctc ? &best : &m->outs, &L, dst, to_shm, job.wait_ms);
+      ok = respond(fd, true, "", job.res.ms, ctc ? &best : &m->outs, &L, dst, to_shm, job.wait_ms, job.queued_ms);
     }
     if (!ok) break;
   }

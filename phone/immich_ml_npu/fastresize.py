@@ -3,6 +3,8 @@ Pillow's Image.resize for RGB pictures with the same pixels, faster (Pillow has 
 Installed as immich_ml/fastresize.py, next to libfastresize.so (see install.sh and fastresize.c).
 
 The coefficients are made like Pillow's precompute_coeffs and normalize_coeffs_8bpc, in double precision with `math`.
+Where the CPU has the dot product instructions (asimddp, read from /proc/cpuinfo) the library also gets the coefficients cut into
+three signed bytes (_planes) and uses SDOT; the result is the same sum modulo 2^32.
 Safety net: the first picture of every new (size in, size out, filter) is resized both ways; if one byte differs, or the
 library is missing, Pillow does that size from then on and one warning is logged.
 """
@@ -11,6 +13,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import platform
 import threading
 from collections import OrderedDict
 from pathlib import Path
@@ -53,6 +56,43 @@ def _lanczos(x: float) -> float:
 FILTERS = {Image.Resampling.BILINEAR: _bilinear, Image.Resampling.BICUBIC: _bicubic, Image.Resampling.LANCZOS: _lanczos}
 
 
+def _dotprod() -> bool:
+    try:
+        with open("/proc/cpuinfo") as f:
+            return platform.machine() == "aarch64" and any("asimddp" in line.split() for line in f if line.startswith("Features"))
+    except OSError:
+        return False
+
+
+DOTPROD = _dotprod()
+
+
+def _planes(kk: np.ndarray, bounds: np.ndarray) -> tuple[np.ndarray, np.ndarray, int] | None:
+    """Coefficients cut into three signed bytes for the SDOT code in fastresize.c: 16 bytes per output pixel and group of
+    four taps (the bytes of the four taps for k0, k1, k2 and four spare), the start value, and groups; None if one does
+    not fit."""
+    k = kk.astype(np.int64)
+    k0 = ((k + 128) & 255) - 128
+    rest = (k - k0) >> 8
+    k1 = ((rest + 128) & 255) - 128
+    k2 = (rest - k1) >> 8
+    if k2.min() < -128 or k2.max() > 127:
+        return None
+    size_out, ksize = kk.shape
+    groups = (ksize + 3) // 4
+    n = bounds[:, 1].astype(np.int64)
+    plane = np.zeros((size_out, groups, 4, 4), dtype=np.int8)
+    rows = np.arange(size_out)[:, None]
+    for g in range(groups):
+        start = np.minimum(4 * g, n - 4)
+        taps = np.clip(start[:, None] + np.arange(4), 0, ksize - 1)
+        live = ((start[:, None] + np.arange(4)) >= 4 * g) & (g * 4 < n)[:, None] & (n >= 4)[:, None]
+        for i, kp in enumerate((k0, k1, k2)):
+            plane[:, g, i, :] = np.where(live, kp[rows, taps], 0)
+    bias = ((1 << (PRECISION_BITS - 1)) + 128 * k.sum(axis=1)) & 0xFFFFFFFF
+    return plane, bias.astype(np.uint32).view(np.int32), groups
+
+
 class Axis:
     """What one direction of one resize needs: taps per output pixel, bounds, int32 coefficients, rows the pass reads."""
 
@@ -85,6 +125,7 @@ class Axis:
         self.bounds = bounds
         self.shifted = bounds.copy()
         self.shifted[:, 0] -= self.first
+        self.planes = _planes(kk, bounds) if DOTPROD else None
 
 
 def _load() -> ctypes.CDLL | None:
@@ -95,6 +136,7 @@ def _load() -> ctypes.CDLL | None:
             ctypes.c_void_p, ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
             ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
             ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
         ]  # fmt: skip
         return lib
     except (OSError, AttributeError) as e:
@@ -187,10 +229,13 @@ def _fast(img: Image.Image, width: int, height: int, resample: Image.Resampling)
         tmp = np.empty(height * img.width * src[2], dtype=np.uint8)
     else:
         tmp = np.empty((ay.last - ay.first) * width * 3, dtype=np.uint8)
+    hp, hbias, hg = (ax.planes[0].ctypes.data, ax.planes[1].ctypes.data, ax.planes[2]) if ax.planes else (None, None, 0)
+    vp, vbias, vg = (ay.planes[0].ctypes.data, ay.planes[1].ctypes.data, ay.planes[2]) if ay.planes else (None, None, 0)
     code = _lib.fastresize_rgb(
         src[0], src[1], src[2], img.width, out.ctypes.data, width, height, tmp.ctypes.data, ay.first, ay.last,
         need_h, ax.kk.ctypes.data, ax.bounds.ctypes.data, ax.ksize,
         need_v, ay.kk.ctypes.data, (ay.bounds if vfirst or not need_h else ay.shifted).ctypes.data, ay.ksize, vfirst,
+        hp, hbias, hg, vp, vbias, vg,
     )  # fmt: skip
     return out if code == 0 else None
 

@@ -89,6 +89,42 @@ class TestSamePixels:
                 assert np.array_equal(fast(img, *size, resample), pillow(img, *size, resample))
 
 
+class TestDotProductCoefficients:
+    @pytest.mark.parametrize("resample", FILTERS)
+    @pytest.mark.parametrize("sizes", [(1440, 384), (1000, 736), (333, 100), (100, 99), (50, 400), (2000, 3)])
+    def test_the_three_bytes_give_back_the_coefficients(self, sizes, resample):
+        axis = fastresize.Axis(*sizes, resample)
+        planes = fastresize._planes(axis.kk, axis.bounds)
+        assert planes is not None
+        plane, bias, groups = planes
+        for x, (start, n) in enumerate(axis.bounds):
+            assert (axis.kk[x, n:] == 0).all()
+            if n < 4:
+                assert not plane[x].any()
+                continue
+            got = np.zeros(n, dtype=np.int64)
+            for g in range((n + 3) // 4):
+                first = min(4 * g, n - 4)
+                k0, k1, k2 = (plane[x, g, i].astype(np.int64) for i in range(3))
+                got[first : first + 4] += k0 + 256 * k1 + 65536 * k2
+            assert (got == axis.kk[x, :n]).all()
+        assert (bias.astype(np.int64) == ((1 << 21) + 128 * axis.kk.astype(np.int64).sum(axis=1) + 2**31) % 2**32 - 2**31).all()
+
+    @needs_lib
+    def test_the_same_pixels_with_and_without_the_dot_product_code(self, monkeypatch):
+        img = Image.fromarray(np.random.default_rng(3).integers(0, 256, (700, 900, 3), dtype=np.uint8))
+        for size in ((384, 384), (300, 50), (900, 100), (1200, 800)):
+            for resample in FILTERS:
+                monkeypatch.setattr(fastresize, "DOTPROD", True)
+                fastresize._axes.clear()
+                with_dot = fast(img, *size, resample)
+                monkeypatch.setattr(fastresize, "DOTPROD", False)
+                fastresize._axes.clear()
+                assert np.array_equal(fast(img, *size, resample), with_dot)
+                assert np.array_equal(with_dot, pillow(img, *size, resample))
+        fastresize._axes.clear()
+
+
 class TestSafetyNet:
     def test_the_result_is_always_pillows(self):
         for img in pictures(4):

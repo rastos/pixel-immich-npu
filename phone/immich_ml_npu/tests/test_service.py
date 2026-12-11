@@ -14,6 +14,7 @@ import asyncio
 import io
 import json
 import time
+import types
 from pathlib import Path
 
 import numpy as np
@@ -135,12 +136,13 @@ class TestProtocol:
         assert small["text"]
         from immich_ml.models.ocr import ctc
 
-        def logits_run(self, names, feed, options=None):  # what the service did before: every logit, decoded here
-            return npu.client.run(self.spec.model, [self._layout(next(iter(feed.values())))], None, self.spec.norm)
+        def logits_start(self, names, feed, resend=True):  # what the service did before: every logit, decoded here
+            arrays = npu.client.run(self.spec.model, [self._layout(next(iter(feed.values())))], None, self.spec.norm)
+            return types.SimpleNamespace(result=lambda: arrays, cancel=lambda: None)
 
-        real = npu.NpuGraph.run
+        real = npu.NpuGraph.start
         monkeypatch.setattr(
-            npu.NpuGraph, "run", lambda self, *a: (logits_run if self.spec.reduce else real)(self, *a)
+            npu.NpuGraph, "start", lambda self, *a, **k: (logits_start if self.spec.reduce else real)(self, *a, **k)
         )
         monkeypatch.setitem(ctc.GREEDY, "ctc_indices", ctc.logits)
         main.model_cache.clear()
@@ -153,7 +155,7 @@ class TestProtocol:
         feed = {"input": np.zeros((1, 3, 48, 224), np.float32)}
         for index, share in ((npu.OCR_CLASSES, 0.5), (-1, 0.5), (5, 1.5)):
             answer = [np.full((1, 28), index, np.int32), np.full((1, 28), share, np.float32)]
-            monkeypatch.setattr(npu.client, "run", lambda *a: answer)
+            monkeypatch.setattr(npu.Pending, "arrays", lambda self, model: answer)
             with pytest.raises(npu.NpuError):
                 graph.run(None, feed)
 
@@ -208,7 +210,7 @@ class TestProtocol:
             from immich_ml.schemas import TextRecognitionOptions
 
             reader._predict(Image.open(io.BytesIO(text_image)).convert("RGB"), boxes, TextRecognitionOptions())
-            runs.append(list(got))
+            runs.append(sorted(got, key=lambda g: (g[0], g[1][0].tobytes())))  # lines go to the service side by side
         assert [m for m, _ in runs[0]] == [m for m, _ in runs[1]]
         assert {m.rstrip("0123456789x") for m, _ in runs[0]} == {"clip_visual", "face_det", "face_rec", "ocr_det_", "ocr_rec_"}
         for (model, (a,)), (_, (b,)) in zip(*runs):

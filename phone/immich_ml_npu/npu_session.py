@@ -6,7 +6,8 @@ Installed as immich_ml/sessions/npu.py (see install.sh); immich-ml-3.4.2.patch m
 Rules this file keeps (plan "Review Focus"):
   * Nothing here can fall back to another engine.  Every failure to reach the NPU, however the operating system
     words it (FileNotFoundError for a missing socket included), leaves as an `NpuError`, which is an HTTP 500.
-  * A request owns one connection from its first byte to its last, so two requests at once never read each
+  * A request owns one connection from its first byte to its last (a request with several runs on their way at once, see `pipelined`,
+    has one for each), so two requests at once never read each
     other's answer.  The whole exchange (connect, send, receive) has one deadline of `timeout_s` (15 s).
   * Only the three models the NPU has can run.  Any other model name is refused with a clear message.
   * Whatever comes back is checked against what the model must return, so a short, empty or non-finite answer
@@ -15,7 +16,8 @@ Rules this file keeps (plan "Review Focus"):
 
 Socket protocol (owned by npu_server, not changed here): little-endian; request = u32 header_len, JSON
 {"model", "inputs": [{"shape", "dtype"}]}, raw tensors; response = u32 header_len, JSON
-{"ok", "error", "ms", "wait_ms", "outputs": [{"name", "shape", "dtype"}]}, raw tensors.  ms = the NPU run, wait_ms = the wait for it.
+{"ok", "error", "ms", "wait_ms", "at_ms", "outputs": [{"name", "shape", "dtype"}]}, raw tensors.  ms = the NPU run, wait_ms = the wait for it,
+at_ms = when the job joined the queue (the monotonic clock of the phone, in ms), so that runs of one request on their way at once are counted once (timing.py).
 A text reader's request also has "reduce": "ctc": the answer is then the best class of each step (i32) and its softmax share (f32),
 not the 18385 logits of each step, which are up to 12 MB a line.
 On a Unix socket each connection first passes a memory file (memfd, sealed against shrinking) with {"model": "_shm"}: both sides map it, a request
@@ -35,7 +37,8 @@ import socket
 import struct
 import threading
 import time
-from collections.abc import Sequence
+from collections import deque
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -57,7 +60,7 @@ HEALTH_TIMEOUT_S = 5.0
 HEALTH_CACHE_S = 5.0
 MAX_HEADER = 64 * 1024
 MAX_PAYLOAD = 256 * 1024 * 1024
-IDLE_CONNECTIONS = 8
+IDLE_CONNECTIONS = 32
 _SHM_ON = os.environ.get("MACHINE_LEARNING_NPU_SHM", "1").lower() not in _OFF and hasattr(os, "memfd_create")
 F_ADD_SEALS, F_SEAL_SEAL, F_SEAL_SHRINK, F_SEAL_GROW = 1033, 1, 2, 4  # Linux values; Python's fcntl lacks them before 3.14
 SHM_SIZE = 8 << 20  # address space only: pages exist once used, up to the largest request or answer (3.3 MB, 4.3 MB) of the connection
@@ -317,10 +320,10 @@ class NpuClient:
             got += count
         return buffer
 
-    def _exchange(
+    def _send(
         self, conn: _Conn, request: bytes | None, deadline: float, header: bytes, inputs: Sequence[NDArray[Any]] | None
-    ) -> tuple[dict[str, Any], list[NDArray[Any]]]:
-        """One request and its answer.  `request` is the whole message for the socket transfer; with `inputs`, the
+    ) -> None:
+        """Sends one request.  `request` is the whole message for the socket transfer; with `inputs`, the
         tensors go into the memory file and `header` (which has their offsets) is all that is sent."""
         sock = conn.sock
         left = deadline - time.monotonic()
@@ -342,6 +345,8 @@ class NpuClient:
                 raise _StaleConnection from None
             raise NpuError(f"The connection to the NPU broke ({type(e).__name__})") from None
 
+    def _receive(self, conn: _Conn, deadline: float) -> tuple[dict[str, Any], list[NDArray[Any]]]:
+        sock = conn.sock
         (header_len,) = struct.unpack("<I", self._read(sock, 4, deadline, first=True))
         if not 2 <= header_len <= MAX_HEADER:
             raise NpuError(f"The NPU answered with a header of {header_len} bytes")
@@ -383,6 +388,33 @@ class NpuClient:
                     arrays.append(np.ndarray(shape, dtype, buffer=conn.mem, offset=where).copy())
         return answer, arrays
 
+    def start(
+        self,
+        model: str,
+        inputs: Sequence[NDArray[Any]],
+        reduce: str | None = None,
+        norm: dict[str, Any] | None = None,
+        resend: bool = True,
+    ) -> Pending:
+        """Sends a request and returns at once; the answer is `Pending.result()`.  The inputs are copied before this returns.
+        Each request not yet answered has a connection of its own.  resend=False: the caller may reuse the input buffers once
+        this returns, so the request is never sent a second time from them (a connection lost after sending fails it instead)."""
+        specs = [
+            {"shape": list(a.shape), "dtype": _dtype_name(a)} | ({"norm": norm or {}} if a.dtype == np.uint8 else {})
+            for a in inputs
+        ]
+        extra = {"reduce": reduce} if reduce else {}
+        arrays = [np.ascontiguousarray(a, dtype=_DTYPES[_dtype_name(a)]) for a in inputs]
+        sizes = [(a.nbytes + 15) & ~15 for a in arrays]
+        header = json.dumps({"model": model, "inputs": specs} | extra).encode()
+        offsets = [sum(sizes[:i]) for i in range(len(sizes))]
+        shm_header = json.dumps(
+            {"model": model, "inputs": [spec | {"offset": off} for spec, off in zip(specs, offsets)]} | extra
+        ).encode()
+        pending = Pending(self, arrays, header, shm_header, sum(sizes) <= SHM_SIZE, resend)
+        pending._send(time.monotonic() + self.timeout_s)
+        return pending
+
     def call(
         self,
         model: str,
@@ -391,42 +423,7 @@ class NpuClient:
         norm: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], list[NDArray[Any]]]:
         """Runs `model`; returns the answer's header and tensors.  Raises NpuError whatever goes wrong."""
-        specs = [
-            {"shape": list(a.shape), "dtype": _dtype_name(a)} | ({"norm": norm or {}} if a.dtype == np.uint8 else {})
-            for a in inputs
-        ]
-        extra = {"reduce": reduce} if reduce else {}
-        arrays = [np.ascontiguousarray(a, dtype=_DTYPES[_dtype_name(a)]) for a in inputs]
-        sizes = [(a.nbytes + 15) & ~15 for a in arrays]
-        plain: bytes | None = None
-        header = json.dumps({"model": model, "inputs": specs} | extra).encode()
-        fits = sum(sizes) <= SHM_SIZE
-        offsets = [sum(sizes[:i]) for i in range(len(sizes))]
-        shm_header = json.dumps(
-            {"model": model, "inputs": [spec | {"offset": off} for spec, off in zip(specs, offsets)]} | extra
-        ).encode()
-        deadline = time.monotonic() + self.timeout_s
-        for attempt in range(2):
-            conn, reused = self._take(deadline)
-            try:
-                if conn.mem is not None and fits and arrays:
-                    result = self._exchange(conn, None, deadline, shm_header, arrays)
-                else:
-                    if plain is None:
-                        plain = struct.pack("<I", len(header)) + header + b"".join(a.tobytes() for a in arrays)
-                    result = self._exchange(conn, plain, deadline, header, None)
-            except _StaleConnection:
-                conn.close()  # a pooled connection the service had dropped (it restarted): one more try, fresh
-                if reused and attempt == 0:
-                    self.close()  # the others in the pool are from the same dead service
-                    continue
-                raise NpuError("The NPU service closed the connection before it answered") from None
-            except BaseException:
-                conn.close()
-                raise
-            self._give_back(conn)
-            return result
-        raise NpuError("The NPU service did not answer")  # not reachable: the second pass always raises or returns
+        return self.start(model, inputs, reduce, norm).result()
 
     def run(
         self,
@@ -436,11 +433,89 @@ class NpuClient:
         norm: dict[str, Any] | None = None,
     ) -> list[NDArray[Any]]:
         """`call`, for a model that must answer: a refusal by the NPU service is an NpuError too."""
-        header, arrays = self.call(model, inputs, reduce, norm)
+        return self.start(model, inputs, reduce, norm).arrays(model)
+
+
+class Pending:
+    """A request that is sent and not answered.  Ends in `result`, or `cancel`, which drops its connection."""
+
+    def __init__(
+        self, client: NpuClient, arrays: list[NDArray[Any]], header: bytes, shm_header: bytes, fits: bool, resend: bool = True
+    ) -> None:
+        self.client, self.arrays_in, self.header, self.shm_header, self.fits = client, arrays, header, shm_header, fits
+        self.conn: _Conn | None = None
+        self.reused = False
+        self.deadline = 0.0
+        self.plain: bytes | None = None
+        self.resend = resend
+
+    def _send(self, deadline: float) -> None:
+        self.deadline = deadline
+        client = self.client
+        for attempt in range(2):
+            conn, reused = client._take(deadline)
+            try:
+                if conn.mem is not None and self.fits and self.arrays_in:
+                    client._send(conn, None, deadline, self.shm_header, self.arrays_in)
+                else:
+                    if self.plain is None:
+                        self.plain = struct.pack("<I", len(self.header)) + self.header
+                        self.plain += b"".join(a.tobytes() for a in self.arrays_in)
+                    client._send(conn, self.plain, deadline, self.header, None)
+            except _StaleConnection:
+                conn.close()  # a pooled connection the service had dropped (it restarted): one more try, fresh
+                if reused and attempt == 0:
+                    client.close()  # the others in the pool are from the same dead service
+                    continue
+                raise NpuError("The NPU service closed the connection before it answered") from None
+            except BaseException:
+                conn.close()
+                raise
+            self.conn, self.reused = conn, reused
+            return
+        raise NpuError("The NPU service did not answer")  # not reachable: the second pass always raises or returns
+
+    def result(self) -> tuple[dict[str, Any], list[NDArray[Any]]]:
+        """The answer's header and tensors.  Raises NpuError whatever goes wrong."""
+        conn, self.conn = self.conn, None
+        if conn is None:
+            raise NpuError("The NPU request was not sent or is answered already")
+        client = self.client
+        try:
+            try:
+                answer = client._receive(conn, self.deadline)
+            except _StaleConnection:
+                conn.close()
+                if not self.reused or not self.resend:
+                    raise NpuError("The NPU service closed the connection before it answered") from None
+                client.close()  # the others in the pool are from the same dead service
+                self.reused = False
+                self._send(self.deadline)
+                conn, self.conn = self.conn, None
+                try:
+                    answer = client._receive(conn, self.deadline)  # type: ignore[arg-type]
+                except _StaleConnection:
+                    raise NpuError("The NPU service closed the connection before it answered") from None
+        except BaseException:
+            if conn is not None:
+                conn.close()
+            raise
+        client._give_back(conn)  # type: ignore[arg-type]
+        return answer
+
+    def arrays(self, model: str) -> list[NDArray[Any]]:
+        """`result`, for a model that must answer: a refusal by the NPU service is an NpuError too."""
+        header, arrays = self.result()
         if not header["ok"]:
             raise NpuError(f"The NPU service refused {model}: {str(header.get('error') or 'no reason given')[:200]}")
-        timing.add(wait_ms=header.get("wait_ms"), npu_ms=header.get("ms"))
+        timing.add_job(header.get("at_ms"), header.get("wait_ms"), header.get("ms"))
         return arrays
+
+    def cancel(self) -> None:
+        """Gives up the answer.  The service finishes the run, and finds the connection closed."""
+        conn, self.conn = self.conn, None
+        if conn is not None:
+            conn.close()
 
 
 client = NpuClient()
@@ -570,16 +645,23 @@ class NpuGraph:
             return np.ascontiguousarray(array.transpose(0, 2, 3, 1))
         raise NpuError(f"Model {spec.model} takes a {list(spec.shape)} input, not {list(array.shape)}")
 
+    def start(self, output_names: list[str] | None, input_feed: ModelInput, resend: bool = True) -> Run:
+        """`run` without waiting for the answer: `Run.result()` is what `run` returns."""
+        feed = list(input_feed.values())
+        if len(feed) != 1:
+            raise NpuError(f"Model {self.spec.model} takes one input, not {len(feed)}")
+        sent = client.start(self.spec.model, [self._layout(feed[0])], self.spec.reduce, self.spec.norm, resend)
+        return Run(self, sent)
+
     def run(
         self,
         output_names: list[str] | None,
         input_feed: ModelInput,
         run_options: Any = None,
     ) -> list[NDArray[np.float32]]:
-        feed = list(input_feed.values())
-        if len(feed) != 1:
-            raise NpuError(f"Model {self.spec.model} takes one input, not {len(feed)}")
-        arrays = client.run(self.spec.model, [self._layout(feed[0])], self.spec.reduce, self.spec.norm)
+        return self.start(output_names, input_feed).result()
+
+    def check(self, arrays: list[NDArray[Any]]) -> list[NDArray[np.float32]]:
         expected = self.spec.outputs
         if len(arrays) != len(expected):
             raise NpuError(f"Model {self.spec.model} returned {len(arrays)} outputs, not {len(expected)}")
@@ -595,6 +677,45 @@ class NpuGraph:
         if self.spec.reduce and (arrays[0].shape != arrays[1].shape or arrays[1].min() < 0 or arrays[1].max() > 1.001):
             raise NpuError(f"Model {self.spec.model} returned shares that do not fit its characters")
         return arrays  # type: ignore[return-value]
+
+
+class Run:
+    """A run that is sent to the NPU and not answered yet."""
+
+    def __init__(self, graph: NpuGraph, sent: Pending) -> None:
+        self.graph, self.sent = graph, sent
+
+    def result(self) -> list[NDArray[np.float32]]:
+        return self.graph.check(self.sent.arrays(self.graph.spec.model))
+
+    def cancel(self) -> None:
+        self.sent.cancel()
+
+
+AHEAD = max(1, int(os.environ.get("MACHINE_LEARNING_NPU_AHEAD", "3")))  # runs of one request on their way at the same time
+
+
+def pipelined(jobs: Iterable[tuple[Any, ModelInput, Any]], ahead: int = AHEAD) -> Iterator[tuple[Any, list[NDArray[Any]]]]:
+    """Runs `(graph, input_feed, tag)` of `jobs`, up to `ahead` sent before the first is answered, and yields `(tag, outputs)` in
+    the order of `jobs`.  An error ends it at that run, and the runs on their way are dropped.  Each input is copied when its run
+    is sent, so `jobs` may reuse its buffers.  A graph without `start` (not the NPU's) runs when its turn comes."""
+    waiting: deque[tuple[Any, Any]] = deque()
+    try:
+        for graph, feed, tag in jobs:
+            if hasattr(graph, "start"):
+                waiting.append((tag, graph.start(None, feed, resend=False)))  # `jobs` may overwrite the inputs once sent
+            else:
+                waiting.append((tag, graph.run(None, feed)))
+            while len(waiting) >= ahead:
+                tag, run = waiting.popleft()
+                yield tag, run.result() if hasattr(run, "result") else run
+        while waiting:
+            tag, run = waiting.popleft()
+            yield tag, run.result() if hasattr(run, "result") else run
+    finally:
+        for _, run in waiting:
+            if hasattr(run, "cancel"):
+                run.cancel()
 
 
 class NpuSession:

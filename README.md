@@ -47,9 +47,24 @@ A second round, compared by switching between both versions six times (three rou
 
 Together: 645 to 594 ms per picture in an import, 1332 to 1155 ms one task at a time, OCR 672 to 512 ms. The first round ran on a rested phone; without it the import gains 4%, not 8%. The NPU is busy about 90% of an import, so little more can be gained outside it.
 
+A third round, compared the same way (three rounds each, 120 pictures per round):
+
+| Change | Before | After | Needs root |
+|---|---|---|---|
+| Text lines and faces of one picture go to the NPU without waiting for the answer before (up to 3, `MACHINE_LEARNING_NPU_AHEAD`) | OCR of one picture with text 513 ms | 445 ms | no |
+| `npu_server` copies the next input in place before its turn, and its connection threads run at nice 10, so the NPU no longer waits between two runs | NPU busy 96% of an import | 98% | no |
+| Typed search goes ahead of the queue (nothing waits more than a second behind it); 9 request threads instead of 4 | typed search during an import: 280-310 ms on average, 970-1200 ms at worst | 200-230 ms, 420-660 ms | no |
+| Pictures shrunk with dot-product instructions (`asimddp`), same pixels as Pillow | 4.2 ms for photo search in a loop | 2.9 ms | no |
+
+Together: 641 to 622 ms per picture in an import (94 to 97 pictures a minute), 1196 to 1063 ms one task at a time, faces 182 to 136 ms. The NPU now computes about 98% of an import, so an import only gets faster if the NPU's own work does.
+
+Immich job settings for this phone: Smart Search 2, Face Detection 3, OCR 3 (Administration, Settings, Job Settings). With all three queues running, 1/1/1 already keeps the NPU busy; the higher values matter when one queue runs alone. Higher values gave nothing; double them still worked without errors.
+
 - **Root:** only the pinning uses it, for `npu_server` (cores 4-7) and for the ML service (cores 6-7), through `su` (Magisk) at every start. Without root everything still works, but unpinned and clearly slower.
 - **Waiting and work apart:** `/status` splits each time into waiting (for a thread or the NPU) and work. When many photos arrive at once the waiting grows, not the work.
 - **Tried, no gain:** grouping requests by task. Changing the model between requests costs nothing measurable (`tools/bench_switch.py`).
+- **Tried, slower:** a minimum CPU clock for the ML service (`uclampset`, 50% and 75%). Single OCR and face requests got 15-30% faster, but the NPU slowed down and an import lost about 5%.
+- **Tried, worse results:** decoding JPEGs at half size. Photo search stayed as good, but OCR lost a quarter of its text lines and small faces changed, for at most a few ms that an import hides behind the NPU anyway.
 - **Tried, too little gain:** faces and text finding on the phone's GPU next to the NPU. 6% faster at first, 1% under sustained load, because photo search takes three quarters of the NPU time and slows down while the GPU works. Text reading does not run on the GPU.
 
 ## Accuracy

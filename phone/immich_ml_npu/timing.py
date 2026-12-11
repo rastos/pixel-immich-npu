@@ -18,9 +18,30 @@ from typing import Any
 
 @dataclass
 class Split:
-    wait_ms: float = 0.0
-    npu_ms: float = 0.0
+    plain_wait_ms: float = 0.0  # added up as it comes
+    plain_npu_ms: float = 0.0
+    spans: list[tuple[float, float, float]] = field(default_factory=list)  # queued, started, ended: the service's clock, ms
     lock: Lock = field(default_factory=Lock)
+
+    @property
+    def npu_ms(self) -> float:
+        return self.plain_npu_ms + sum(end - start for _, start, end in self.spans)  # the NPU runs one at a time
+
+    @property
+    def wait_ms(self) -> float:
+        events = sorted([(q, 0, 1) for q, _, _ in self.spans] + [(s, 0, -1) for _, s, _ in self.spans]
+                        + [(s, 1, 1) for _, s, _ in self.spans] + [(e, 1, -1) for _, _, e in self.spans])
+        queued = running = 0
+        waited, last = 0.0, 0.0
+        for at, which, step in events:
+            if queued > 0 and running == 0:
+                waited += at - last
+            last = at
+            if which == 0:
+                queued += step
+            else:
+                running += step
+        return self.plain_wait_ms + waited
 
 
 current: ContextVar[Split | None] = ContextVar("npu_request_split", default=None)
@@ -31,8 +52,20 @@ def add(wait_ms: Any = None, npu_ms: Any = None) -> None:
     split = current.get()
     if split is not None:
         with split.lock:
-            split.wait_ms += float(wait_ms or 0.0)
-            split.npu_ms += float(npu_ms or 0.0)
+            split.plain_wait_ms += float(wait_ms or 0.0)
+            split.plain_npu_ms += float(npu_ms or 0.0)
+
+
+def add_job(at_ms: Any, wait_ms: Any, npu_ms: Any) -> None:
+    """One run of the NPU service: `at_ms` is when it was queued there (the service's clock), then it waited and ran.  An answer
+    without `at_ms` counts alone, as it came."""
+    if not isinstance(at_ms, (int, float)) or isinstance(at_ms, bool):
+        return add(wait_ms, npu_ms)
+    split = current.get()
+    if split is not None:
+        wait, ran = float(wait_ms or 0.0), float(npu_ms or 0.0)
+        with split.lock:
+            split.spans.append((at_ms, at_ms + wait, at_ms + wait + ran))
 
 
 class ThreadPoolExecutor(futures.ThreadPoolExecutor):

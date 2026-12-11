@@ -205,6 +205,7 @@ class FakeNpu:
                 "error": error,
                 "ms": ms,
                 "wait_ms": self.wait_ms,
+                "at_ms": time.monotonic() * 1000 - self.wait_ms - ms,
                 "outputs": [
                     {"name": f"out{i}", "shape": list(a.shape), "dtype": "f32" if a.dtype == np.float32 else "i32"}
                     | ({} if places is None else {"offset": places[i]})

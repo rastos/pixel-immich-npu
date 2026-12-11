@@ -49,3 +49,6 @@ Port 3003 has no login: LAN only, never forward it.
 - Compare versions by switching back and forth: under load the NPU itself gets up to 17% slower, so "before, then after" misleads.
 - A model's result stays in its own memory until read (`hold`/`release` in `npu_server.cc`): never let it run again before that, or requests get each other's results.
 - `/status` milliseconds include waiting. Judge speed by work, or by pictures per minute.
+- OCR lines and faces of one request run ahead (`pipelined` in `npu_session.py`), each on its own connection. Inputs may be overwritten once sent, so such a request is never sent twice (`resend=False`): a lost connection fails it.
+- `npu_server` puts an input in the model's tensor before its turn only while that model is idle (`precopy`, `slot_*`); a test version that trusts a stale copy must be caught by the stress test.
+- Connection threads of `npu_server` run at nice 10: at normal priority, reading one result delayed the next NPU run (2% of an import).
