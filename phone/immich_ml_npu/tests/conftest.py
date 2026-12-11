@@ -56,6 +56,7 @@ def build_tree(dest: Path) -> None:
     shutil.copy(APP / "npu_session.py", dest / "immich_ml" / "sessions" / "npu.py")
     shutil.copy(APP / "npu_charset.txt", dest / "immich_ml" / "sessions" / "npu_charset.txt")
     shutil.copy(APP / "status.py", dest / "immich_ml" / "status.py")
+    shutil.copy(APP / "timing.py", dest / "immich_ml" / "timing.py")
 
 
 def windows_shims() -> None:
@@ -89,10 +90,10 @@ os.environ.update(
 )
 
 import httpx  # noqa: E402
-from concurrent.futures import ThreadPoolExecutor  # noqa: E402
 
 from fake_npu_server import FakeNpu  # noqa: E402
 from immich_ml import main, status  # noqa: E402
+from immich_ml.timing import ThreadPoolExecutor  # noqa: E402
 from immich_ml.sessions import npu  # noqa: E402
 
 
@@ -109,7 +110,7 @@ def fake_server():
 @pytest.fixture
 def fake(fake_server):
     """The fake NPU service, reset, with the client pointed at it."""
-    fake_server.mode, fake_server.delay, fake_server.healthy = "normal", 0.0, True
+    fake_server.mode, fake_server.delay, fake_server.healthy, fake_server.wait_ms = "normal", 0.0, True, 0.0
     fake_server.log.clear()
     fake_server.peak = 0
     npu.client.close()

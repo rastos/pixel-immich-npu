@@ -52,7 +52,7 @@ debian)
 app)
   HERE=$(cd "$(dirname "$0")" && pwd)
   DIST=$ROOT/opt/immich-ml/dist; mkdir -p "$DIST"
-  cp "$HERE/immich-ml-3.4.2.patch" "$HERE/npu_session.py" "$HERE/npu_charset.txt" "$HERE/status.py" "$HERE/immich-ml.env" "$DIST/"
+  cp "$HERE/immich-ml-3.4.2.patch" "$HERE/npu_session.py" "$HERE/npu_charset.txt" "$HERE/status.py" "$HERE/timing.py" "$HERE/immich-ml.env" "$DIST/"
   bash "$HERE/run.sh" exec /bin/bash -c '
     set -eu; export DEBIAN_FRONTEND=noninteractive
     cd /opt/immich-ml
@@ -74,6 +74,7 @@ app)
     cp ../dist/npu_session.py immich_ml/sessions/npu.py
     cp ../dist/npu_charset.txt immich_ml/sessions/npu_charset.txt
     cp ../dist/status.py immich_ml/status.py
+    cp ../dist/timing.py immich_ml/timing.py
     mkdir -p /opt/immich-ml/cache; cp ../dist/immich-ml.env /opt/immich-ml/env
     export MACHINE_LEARNING_CACHE_FOLDER=/opt/immich-ml/cache HF_HOME=/opt/immich-ml/cache/hf-cache
     # the small files the SigLIP2 model reads (config, preprocessing, tokenizer) -- never weights

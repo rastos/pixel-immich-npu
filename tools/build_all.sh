@@ -35,7 +35,7 @@ done
 python phone/npu_server/make_canaries.py --out "$W/server_work"
 cp "$W"/server_work/canary/* "$OUT/canary/"
 cp -r "$W"/tflite_aar/x/headers/* "$OUT/inc/"; cp "$W/tflite_aar/x/jni/arm64-v8a/libtensorflowlite_jni.so" "$OUT/lib/"
-cp phone/npu_server/{npu_server.cc,sockcat.cc,build.sh,models.json} "$OUT/"
+cp phone/npu_server/{npu_server.cc,sockcat.cc,build.sh,start.sh,models.json} "$OUT/"
 cp -r phone/immich_ml_npu "$W/phone/"; cp phone/deploy.sh "$W/phone/"
 (cd "$OUT/models" && sha256sum -c "$OLDPWD/models.sha256") || echo "NOTE: some hashes differ from the reference build; the server's start check decides."
 echo "BUILT: copy the contents of $W/phone to ~/npu on the phone, then run: bash ~/npu/deploy.sh"

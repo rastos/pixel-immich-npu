@@ -15,8 +15,8 @@ mk() {
 }
 mk immich-npu <<'R'
 #!/data/data/com.termux/files/usr/bin/sh
-cd /data/data/com.termux/files/home/npu/server || exit 1
-exec ./npu_server 2>&1
+export HOME=/data/data/com.termux/files/home
+exec bash $HOME/npu/server/start.sh 2>&1
 R
 mk immich-ml <<'R'
 #!/data/data/com.termux/files/usr/bin/sh

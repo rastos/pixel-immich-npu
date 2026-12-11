@@ -8,7 +8,7 @@
 //
 // Rules implemented here:
 //   * no inference on the CPU: every model must print "Replacing N out of N node(s) with delegate" (checked, else exit 2)
-//   * one NPU run at a time (queue); one thread per connection
+//   * one NPU run at a time (queue); one thread per connection, which also prepares the picture and reads and checks the result
 //   * known-input check of every model at start and hourly when idle: cosine >= min_cos against the stored output, else exit 1
 //   * any NNAPI error, or a run longer than 10 s: exit 1 at once, never retried in-process
 //   * refuses to start / aborts the load if MemAvailable < floor (default 1200 MB)
@@ -213,6 +213,7 @@ static std::string jesc(const std::string& s) {
 struct OutSpec {
   std::string name;
   std::vector<int64_t> shape;  // shape in the response (ONNX layout)
+  const char* dtype = "f32";
   int tfl_index = 0;           // output tensor of the LAST piece that holds it
   bool transpose_ct = false;   // tflite [1,C,T] -> response [1,T,C]
 };
@@ -245,6 +246,13 @@ struct Model {
   int64_t embed_rows = 0, embed_dim = 0;
   const float* embed = nullptr;
   Canary canary;
+  // The result of a run stays in the model's own memory until it is read, so the model must not run again before that; others may.
+  std::mutex result_mu;
+  std::condition_variable result_cv;
+  bool result_unread = false;
+  void hold() { std::lock_guard<std::mutex> l(result_mu); result_unread = true; }
+  void release() { { std::lock_guard<std::mutex> l(result_mu); result_unread = false; } result_cv.notify_one(); }
+  void wait_read() { std::unique_lock<std::mutex> l(result_mu); result_cv.wait(l, [&] { return !result_unread; }); }
   double load_ms = 0;
   long mem_after_mb = 0;
 };
@@ -370,6 +378,34 @@ static void watchdog() {
   }
 }
 
+// How a picture sent as bytes (NHWC, RGB) becomes the numbers the model takes: v / div * mul - sub, each step rounded to float as numpy
+// does it in Immich.  bgr: the planes change places.  pad127: columns at the right that are 127 all over are the padding of a text line,
+// which is 0 for the model.
+struct Norm { float div = 1, mul = 1, sub = 0; bool bgr = false, pad127 = false; };
+static void bytes_to_float(const uint8_t* in, int64_t H, int64_t W, const Norm& n, float* out) {
+  float lut[256];
+  for (int i = 0; i < 256; i++) {
+    volatile float v = (float)i;  // volatile: no fused multiply-subtract, which rounds differently
+    v = v / n.div;
+    v = v * n.mul;
+    lut[i] = v - n.sub;
+  }
+  int64_t content = W;
+  if (n.pad127)
+    for (bool pad = true; content > 0; content--) {
+      for (int64_t y = 0; pad && y < H; y++)
+        for (int c = 0; c < 3; c++) pad &= in[(y * W + content - 1) * 3 + c] == 127;
+      if (!pad) break;
+    }
+  const int a = n.bgr ? 2 : 0, b = n.bgr ? 0 : 2;
+  for (int64_t y = 0; y < H; y++) {
+    const uint8_t* s = in + y * W * 3;
+    float* d = out + y * W * 3;
+    for (int64_t x = 0; x < content; x++, s += 3, d += 3) { d[0] = lut[s[a]]; d[1] = lut[s[1]]; d[2] = lut[s[b]]; }
+    std::fill(d, out + (y + 1) * W * 3, 0.f);
+  }
+}
+
 struct RunResult {
   std::vector<std::vector<uint8_t>> out;
   std::string err;  // non-empty: request error (not fatal)
@@ -379,6 +415,7 @@ struct RunResult {
 // test-only options (off by default, announced loudly at start): fake delay / fake NaN in normal requests of one model, wrong canary reference, short canary interval
 static std::string g_test_delay_model, g_test_nan_model, g_test_badref_model;
 static std::atomic<bool> g_test_armed{false};  // set after READY so the start-up canaries are not touched
+static bool ctc_best(const float* x, int64_t C, int64_t T, int32_t* index, float* share);
 static void run_model(Model& m, const uint8_t* in, size_t in_len, RunResult& r, bool is_canary = false) {
   std::vector<float> emb;
   const void* cur = in;
@@ -406,8 +443,21 @@ static void run_model(Model& m, const uint8_t* in, size_t in_len, RunResult& r, 
   if (!is_canary && g_test_armed && m.name == g_test_delay_model) { slog("TEST OPTION: fake 12 s delay inside a run of %s", m.name.c_str()); sleep(12); }
   g_run_start_ns = 0;
   r.ms = now_ms() - t0;
+}
+// copies the result of the last run out of the model's memory and checks it; on the connection's thread, so the NPU can go on
+static void read_result(Model& m, RunResult& r, bool is_canary = false, bool ctc = false) {
   Piece& last = m.pieces.back();
   r.out.clear();
+  if (ctc) {  // the reader's answer instead of every class of every step: 8 bytes per step, not 73540
+    const OutSpec& o = m.outs[0];
+    const TfLiteTensor* t = TfLiteInterpreterGetOutputTensor(last.it, o.tfl_index);
+    int64_t T = o.shape[1], C = o.shape[2];
+    if (TfLiteTensorByteSize(t) != (size_t)(C * T) * 4) die(2, "output size mismatch in %s", m.name.c_str());
+    r.out.assign(2, std::vector<uint8_t>(T * 4));
+    bool fine = ctc_best((const float*)TfLiteTensorData(t), C, T, (int32_t*)r.out[0].data(), (float*)r.out[1].data());
+    if (!fine || (g_test_armed && m.name == g_test_nan_model)) die(1, "non-finite value in the output of %s; not answering", m.name.c_str());
+    return;
+  }
   for (auto& o : m.outs) {
     const TfLiteTensor* t = TfLiteInterpreterGetOutputTensor(last.it, o.tfl_index);
     size_t bytes = TfLiteTensorByteSize(t);
@@ -446,6 +496,30 @@ static void run_model(Model& m, const uint8_t* in, size_t in_len, RunResult& r, 
   }
 }
 
+// What a greedy CTC reader needs of the logits [C][T] (class by class, as the NPU writes them): per step the best class and, where a
+// character is read there (not blank = class 0, not a repeat of the step before), its softmax share, summed like Immich does over the
+// classes within 16 of the best; 0 elsewhere.  Returns false when a logit is not finite.
+static bool ctc_best(const float* x, int64_t C, int64_t T, int32_t* index, float* share) {
+  std::vector<float> best(x, x + T), sum(T, 0.f);
+  std::fill(index, index + T, 0);
+  int bad = 0;
+  for (int64_t c = 0; c < C; c++) {
+    const float* row = x + c * T;
+    for (int64_t t = 0; t < T; t++) {
+      bad |= !(fabsf(row[t]) <= 3.4e38f);
+      if (row[t] > best[t]) { best[t] = row[t]; index[t] = (int32_t)c; }
+    }
+  }
+  if (bad) return false;
+  for (int64_t c = 0; c < C; c++) {
+    const float* row = x + c * T;
+    for (int64_t t = 0; t < T; t++)
+      if (row[t] > best[t] - 16.f) sum[t] += expf(row[t] - best[t]);
+  }
+  for (int64_t t = 0; t < T; t++) share[t] = index[t] != 0 && (t == 0 || index[t] != index[t - 1]) ? 1.f / sum[t] : 0.f;
+  return true;
+}
+
 static double cosine(const float* a, const float* b, size_t n) {
   double ab = 0, aa = 0, bb = 0;
   for (size_t i = 0; i < n; i++) { ab += (double)a[i] * b[i]; aa += (double)a[i] * a[i]; bb += (double)b[i] * b[i]; }
@@ -455,7 +529,9 @@ static double cosine(const float* a, const float* b, size_t n) {
 // returns the worst cosine over the outputs; exits 1 when below min_cos
 static double check_canary(Model& m, const char* when) {
   RunResult r;
+  m.wait_read();
   run_model(m, m.canary.in.data(), m.canary.in.size(), r, true);
+  if (r.err.empty()) read_result(m, r, true);
   if (!r.err.empty()) die(1, "canary of %s could not run: %s", m.name.c_str(), r.err.c_str());
   double worst = 1.0;
   for (size_t i = 0; i < m.outs.size(); i++) {
@@ -474,6 +550,7 @@ struct Job {
   Model* m = nullptr;
   std::vector<uint8_t> in;
   RunResult res;
+  double queued_ms = 0, wait_ms = 0;  // when it joined the queue; how long it then waited for the NPU
   std::mutex mu;
   std::condition_variable cv;
   bool done = false;
@@ -512,12 +589,15 @@ static void worker() {
       continue;
     }
     just_checked = false;
+    j->m->wait_read();
+    j->wait_ms = now_ms() - j->queued_ms;
     run_model(*j->m, j->in.data(), j->in.size(), j->res);
+    if (j->res.err.empty()) j->m->hold();  // until the connection's thread has read it
     {
       std::lock_guard<std::mutex> l(j->mu);
       j->done = true;
+      j->cv.notify_one();  // under the lock: the job is gone once its owner sees `done`
     }
-    j->cv.notify_one();
   }
 }
 
@@ -563,13 +643,13 @@ static bool write_full(int fd, const void* buf, size_t n) {
   }
   return true;
 }
-static bool respond(int fd, bool ok, const std::string& err, double ms, const std::vector<OutSpec>* specs, const std::vector<std::vector<uint8_t>>* tensors) {
+static bool respond(int fd, bool ok, const std::string& err, double ms, const std::vector<OutSpec>* specs, const std::vector<std::vector<uint8_t>>* tensors, double wait_ms = 0) {
   std::string h = fmt("{\"ok\":%s,\"error\":", ok ? "true" : "false");
   h += err.empty() ? "null" : "\"" + jesc(err) + "\"";
-  h += fmt(",\"ms\":%.3f,\"outputs\":[", ms);
+  h += fmt(",\"ms\":%.3f,\"wait_ms\":%.3f,\"outputs\":[", ms, wait_ms);
   if (specs)
     for (size_t i = 0; i < specs->size(); i++) {
-      h += fmt("%s{\"name\":\"%s\",\"shape\":%s,\"dtype\":\"f32\"}", i ? "," : "", jesc((*specs)[i].name).c_str(), shape_str((*specs)[i].shape).c_str());
+      h += fmt("%s{\"name\":\"%s\",\"shape\":%s,\"dtype\":\"%s\"}", i ? "," : "", jesc((*specs)[i].name).c_str(), shape_str((*specs)[i].shape).c_str(), (*specs)[i].dtype);
     }
   h += "]}";
   uint32_t hl = (uint32_t)h.size();
@@ -618,7 +698,7 @@ static void handle_conn(int fd) {
     const Json* jm = h.get("model");
     const Json* ji = h.get("inputs");
     if (!jm || jm->t != Json::STR) { respond(fd, false, "header has no model name", 0, nullptr, nullptr); break; }
-    struct In { std::vector<int64_t> shape; bool i32; };
+    struct In { std::vector<int64_t> shape; bool i32, u8; Norm norm; };
     std::vector<In> ins;
     uint64_t total = 0;
     bool bad = false;
@@ -628,9 +708,18 @@ static void handle_conn(int fd) {
         for (auto& e : ji->a) {
           const Json* js = e.get("shape");
           const Json* jd = e.get("dtype");
-          if (e.t != Json::OBJ || !js || js->t != Json::ARR || !jd || jd->t != Json::STR || (jd->s != "f32" && jd->s != "i32")) { bad = true; break; }
+          if (e.t != Json::OBJ || !js || js->t != Json::ARR || !jd || jd->t != Json::STR || (jd->s != "f32" && jd->s != "i32" && jd->s != "u8")) { bad = true; break; }
           In in;
           in.i32 = jd->s == "i32";
+          in.u8 = jd->s == "u8";
+          if (in.u8) {
+            const Json* jn = e.get("norm");
+            if (!jn || jn->t != Json::OBJ) { bad = true; break; }
+            auto num = [&](const char* k, float& v) { const Json* x = jn->get(k); if (x && x->t == Json::NUM) v = (float)x->n; };
+            num("div", in.norm.div); num("mul", in.norm.mul); num("sub", in.norm.sub);
+            in.norm.bgr = jn->get("bgr") && jn->get("bgr")->b;
+            in.norm.pad127 = jn->get("pad127") && jn->get("pad127")->b;
+          }
           uint64_t el = 1;
           for (auto& d : js->a) {
             if (d.t != Json::NUM || d.n < 0 || d.n > 1e9 || d.n != floor(d.n)) { bad = true; break; }
@@ -639,7 +728,7 @@ static void handle_conn(int fd) {
             if (el > kMaxRequestBytes) { bad = true; break; }
           }
           if (bad) break;
-          total += el * 4;
+          total += in.u8 ? el : el * 4;
           if (total > kMaxRequestBytes) { bad = true; break; }
           ins.push_back(in);
         }
@@ -659,14 +748,32 @@ static void handle_conn(int fd) {
     if (!g_ready) { if (!respond(fd, false, "not ready: " + g_not_ready_reason, 0, nullptr, nullptr)) break; continue; }
     if (ins.size() != 1) { if (!respond(fd, false, fmt("model %s takes 1 input, got %zu", name.c_str(), ins.size()), 0, nullptr, nullptr)) break; continue; }
     if (ins[0].i32 != m->in_i32 || ins[0].shape != m->in_shape) {
-      if (!respond(fd, false, fmt("wrong input for %s: got %s %s, expected %s %s", name.c_str(), ins[0].i32 ? "i32" : "f32", shape_str(ins[0].shape).c_str(), m->in_i32 ? "i32" : "f32",
+      if (!respond(fd, false, fmt("wrong input for %s: got %s %s, expected %s %s", name.c_str(), ins[0].i32 ? "i32" : ins[0].u8 ? "u8" : "f32", shape_str(ins[0].shape).c_str(), m->in_i32 ? "i32" : "f32",
                                   shape_str(m->in_shape).c_str()), 0, nullptr, nullptr))
         break;
       continue;
     }
+    if (ins[0].u8) {  // on this connection's thread, so the NPU does not wait for it
+      if (m->in_shape.size() != 4 || m->in_shape[0] != 1 || m->in_shape[3] != 3) { if (!respond(fd, false, name + " takes no picture", 0, nullptr, nullptr)) break; continue; }
+      std::vector<uint8_t> f(data.size() * 4);
+      bytes_to_float(data.data(), m->in_shape[1], m->in_shape[2], ins[0].norm, (float*)f.data());
+      data = std::move(f);
+    }
+    std::vector<OutSpec> best;
+    if (const Json* jr = h.get("reduce")) {  // optional; a request without it gets every output in full
+      if (jr->t != Json::STR || jr->s != "ctc" || m->outs.size() != 1 || !m->outs[0].transpose_ct) {
+        if (!respond(fd, false, "this reduce is not available for " + name, 0, nullptr, nullptr)) break;
+        continue;
+      }
+      best.resize(2);
+      best[0].name = "ctc_indices"; best[0].dtype = "i32";
+      best[1].name = "ctc_confidence";
+      best[0].shape = best[1].shape = {1, m->outs[0].shape[1]};
+    }
     Job job;
     job.m = m;
     job.in = std::move(data);
+    job.queued_ms = now_ms();
     {
       std::lock_guard<std::mutex> l(g_q_mu);
       g_q.push_back(&job);
@@ -676,9 +783,13 @@ static void handle_conn(int fd) {
       std::unique_lock<std::mutex> l(job.mu);
       job.cv.wait(l, [&] { return job.done; });
     }
+    if (job.res.err.empty()) {
+      read_result(*m, job.res, false, !best.empty());
+      m->release();
+    }
     bool ok;
     if (!job.res.err.empty()) ok = respond(fd, false, job.res.err, 0, nullptr, nullptr);
-    else ok = respond(fd, true, "", job.res.ms, &m->outs, &job.res.out);
+    else ok = respond(fd, true, "", job.res.ms, !best.empty() ? &best : &m->outs, &job.res.out, job.wait_ms);
     if (!ok) break;
   }
   close(fd);

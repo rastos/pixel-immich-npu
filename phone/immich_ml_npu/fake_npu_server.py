@@ -12,7 +12,7 @@ usable; tensor bytes that cannot be what the model takes close the connection.
 Models: face_det, face_rec and the OCR detectors/readers run the real ONNX files when they are found
 (FAKE_NPU_ONNX, default $NPU_WORK/dl_onnx); clip_visual and clip_textual give a deterministic
 pseudo-embedding of their input, because the SigLIP2 weights are not needed to test the service around them.
-OCR readers answer logits (log of the ONNX probabilities), as the NPU does.
+OCR readers answer logits (log of the ONNX probabilities), or with "reduce": "ctc" the best class per step and its share.
 
 Run:  python fake_npu_server.py --tcp 9099        (or --unix PATH on a system that has Unix sockets)
 In a test: `with FakeNpu() as npu: ... npu.address` (tcp:127.0.0.1:PORT), and set npu.mode / npu.healthy / npu.delay.
@@ -37,7 +37,7 @@ import numpy as np
 ONNX_DIR = Path(os.environ.get("FAKE_NPU_ONNX", (__import__("os").environ.get("NPU_WORK", "work") + "/dl_onnx")))
 MAX_HEADER = 64 * 1024
 MAX_TENSOR = 128 * 1024 * 1024
-DTYPES = {"f32": np.dtype("<f4"), "i32": np.dtype("<i4")}
+DTYPES = {"f32": np.dtype("<f4"), "i32": np.dtype("<i4"), "u8": np.dtype("u1")}
 
 CANVASES = ((736, 736), (736, 992), (736, 1120), (736, 1472), (992, 736), (1120, 736), (1472, 736))
 WIDTHS = (224, 320, 448, 640, 960, 1280)
@@ -94,6 +94,7 @@ class FakeNpu:
         # | nan (outputs full of NaN) | truncate (promise the outputs, send half, close) | refuse (ok=false)
         self.mode = "normal"
         self.delay = 0.0
+        self.wait_ms = 0.0  # what it says each request waited for the NPU
         self.log: list[tuple[str, list[list[int]]]] = []  # model and input shapes, for tests
         self.connections = 0
         self.in_flight = 0
@@ -160,13 +161,13 @@ class FakeNpu:
             got += len(data)
         return b"".join(chunks)
 
-    @staticmethod
-    def _reply(conn: socket.socket, ok: bool, error: str | None, ms: float, outputs: list[np.ndarray]) -> None:
+    def _reply(self, conn: socket.socket, ok: bool, error: str | None, ms: float, outputs: list[np.ndarray]) -> None:
         header = json.dumps(
             {
                 "ok": ok,
                 "error": error,
                 "ms": ms,
+                "wait_ms": self.wait_ms,
                 "outputs": [
                     {"name": f"out{i}", "shape": list(a.shape), "dtype": "f32" if a.dtype == np.float32 else "i32"}
                     for i, a in enumerate(outputs)
@@ -211,6 +212,7 @@ class FakeNpu:
                     if body is None:
                         return
                     tensors.append(np.frombuffer(body, dtype=dt).reshape(shape))
+                tensors = [self.numbers(t, s.get("norm") or {}) if t.dtype == np.uint8 else t for t, s in zip(tensors, specs)]
                 self.log.append((str(model), shapes))
                 with self._mutex:
                     self.in_flight += 1
@@ -228,6 +230,8 @@ class FakeNpu:
                         if self.mode == "refuse" and str(model) != "_health":
                             raise ValueError("fake refusal")
                         outputs = self._run(str(model), tensors)
+                        if request.get("reduce") == "ctc":
+                            outputs = self.best(outputs[0])
                     except ValueError as e:
                         self._reply(conn, False, str(e), 0.0, [])
                         continue
@@ -235,10 +239,11 @@ class FakeNpu:
                         if self.mode == "empty":
                             outputs = []
                         elif self.mode == "nan":
-                            outputs = [np.full_like(o, np.nan) for o in outputs]
+                            outputs = [np.full_like(o, np.nan) if o.dtype.kind == "f" else o for o in outputs]
                         elif self.mode == "truncate":
                             header = json.dumps({"ok": True, "error": None, "ms": 1.0, "outputs": [
-                                {"name": "out0", "shape": list(outputs[0].shape), "dtype": "f32"}]}).encode()
+                                {"name": "out0", "shape": list(outputs[0].shape),
+                                 "dtype": "f32" if outputs[0].dtype.kind == "f" else "i32"}]}).encode()
                             conn.sendall(struct.pack("<I", len(header)) + header + outputs[0].tobytes()[: outputs[0].nbytes // 2])
                             return
                     self._reply(conn, True, None, (time.perf_counter() - started) * 1000, outputs)
@@ -252,6 +257,29 @@ class FakeNpu:
                 conn.close()
             except OSError:
                 pass
+
+    @staticmethod
+    def numbers(picture: np.ndarray, norm: dict[str, Any]) -> np.ndarray:
+        """A picture's bytes as the model's numbers; written apart from bytes_to_float of the real server."""
+        x = picture.astype(np.float32) / np.float32(norm.get("div", 1))
+        x = x * np.float32(norm.get("mul", 1))
+        x = x - np.float32(norm.get("sub", 0))
+        if norm.get("bgr"):
+            x = x[..., ::-1]
+        if norm.get("pad127"):
+            used = np.flatnonzero((picture != 127).any(axis=(0, 1, 3)))
+            x = x.copy()
+            x[:, :, used[-1] + 1 if len(used) else 0 :] = 0
+        return np.ascontiguousarray(x, dtype=np.float32)
+
+    @staticmethod
+    def best(logits: np.ndarray) -> list[np.ndarray]:
+        """Written apart from the real server: a plain softmax, whose share is given where a character is read."""
+        index = logits.argmax(axis=2)
+        share = 1 / np.exp(logits - logits.max(axis=2, keepdims=True)).sum(axis=2)
+        read = index != 0
+        read[:, 1:] &= index[:, 1:] != index[:, :-1]
+        return [index.astype(np.int32), np.where(read, share, 0).astype(np.float32)]
 
     # -- models ----------------------------------------------------------------------------------------------------
 

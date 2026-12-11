@@ -20,7 +20,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from immich_ml import main, status
+from immich_ml import main, status, timing
 from immich_ml.models.base import InferenceModel
 from immich_ml.schemas import ModelFormat, ModelTask, ModelType, Shape
 from immich_ml.sessions import npu
@@ -130,6 +130,33 @@ class TestProtocol:
         rec = [m for m in seen if m.startswith("ocr_rec_")]
         assert rec and all(seen[m][0][:2] == [1, 48] and seen[m][0][2] == int(m.split("_")[-1]) for m in rec)
 
+    async def test_a_line_reads_the_same_from_the_small_answer_as_from_the_logits(self, http, fake, text_image, monkeypatch):
+        small = (await predict(http, entries("ocr"), text_image)).json()["ocr"]
+        assert small["text"]
+        from immich_ml.models.ocr import ctc
+
+        def logits_run(self, names, feed, options=None):  # what the service did before: every logit, decoded here
+            return npu.client.run(self.spec.model, [self._layout(next(iter(feed.values())))], None, self.spec.norm)
+
+        real = npu.NpuGraph.run
+        monkeypatch.setattr(
+            npu.NpuGraph, "run", lambda self, *a: (logits_run if self.spec.reduce else real)(self, *a)
+        )
+        monkeypatch.setitem(ctc.GREEDY, "ctc_indices", ctc.logits)
+        main.model_cache.clear()
+        large = (await predict(http, entries("ocr"), text_image)).json()["ocr"]
+        assert small["text"] == large["text"] and small["box"] == large["box"]
+        assert np.allclose(small["textScore"], large["textScore"], atol=1e-4)
+
+    def test_characters_that_do_not_exist_are_refused(self, fake, monkeypatch):
+        graph = npu.NpuSession("PP-OCRv5_mobile", (ModelType.RECOGNITION, ModelTask.OCR)).for_shape(Shape(1, width=224))
+        feed = {"input": np.zeros((1, 3, 48, 224), np.float32)}
+        for index, share in ((npu.OCR_CLASSES, 0.5), (-1, 0.5), (5, 1.5)):
+            answer = [np.full((1, 28), index, np.int32), np.full((1, 28), share, np.float32)]
+            monkeypatch.setattr(npu.client, "run", lambda *a: answer)
+            with pytest.raises(npu.NpuError):
+                graph.run(None, feed)
+
     def test_the_default_timeout_is_15_seconds(self):
         assert npu.TIMEOUT_S == 15 and npu.NpuClient().timeout_s == 15
 
@@ -141,7 +168,7 @@ class TestProtocol:
             graph.run(None, {"input": np.zeros((1, 3, 112, 112), np.float64)})
         assert fake.log == []
 
-    def test_a_fixed_text_canvas_is_edge_padded_and_other_graphs_keep_minus_one(self, tmp_path):
+    def test_a_fixed_text_canvas_is_edge_padded_and_other_graphs_keep_black(self, tmp_path):
         from immich_ml.models.ocr.detection import TextDetector
 
         photo = Image.fromarray((np.random.default_rng(1).random((300, 600, 3)) * 255).astype(np.uint8))
@@ -150,16 +177,47 @@ class TestProtocol:
             detector = TextDetector(
                 "PP-OCRv5_mobile", cache_dir=tmp_path, model_format=ModelFormat.NPU, session=session
             )
-            graph = session.for_shape(Shape(1, 736, 736))
-            graph.edge_pad = edge
+            for canvas in npu.OCR_DET_CANVASES:
+                session.for_shape(Shape(1, *canvas)).edge_pad = edge
             _, out, (h, w) = detector._transform(photo, 736)
-            assert out.shape == (1, 3, 736, 1472 if w > 736 else 736) or out.shape[2:] in {(736, 992), (736, 736)}
-            padded_rows, padded_cols = out[0, :, h:, :w], out[0, :, :, w:]
-            if edge:
-                assert np.array_equal(out[0, :, h:, :w], np.repeat(out[0, :, h - 1 : h, :w], out.shape[2] - h, axis=1))
-                assert np.array_equal(padded_cols, np.repeat(out[0, :, :, w - 1 : w], out.shape[3] - w, axis=2))
-            else:
-                assert (padded_rows == -1.0).all() and (padded_cols == -1.0).all()
+            assert out.dtype == np.uint8 and out.shape[1:3] in npu.OCR_DET_CANVASES and out.shape[1:3] != (h, w)
+            rows, cols = out[0, h:, :w], out[0, :, w:]
+            assert (rows == (out[0, h - 1 : h, :w] if edge else 0)).all()
+            assert (cols == (out[0, :, w - 1 : w] if edge else 0)).all()
+
+    async def test_bytes_become_the_numbers_immich_makes_itself(self, http, fake, face_image, text_image, monkeypatch):
+        """Every picture model gets bit for bit what Immich would feed ONNX Runtime."""
+        square = jpeg(Image.fromarray((np.random.default_rng(5).random((736, 736, 3)) * 255).astype(np.uint8)))
+        got: list = []
+        real = fake._run
+        monkeypatch.setattr(fake, "_run", lambda model, tensors: got.append((model, tensors)) or real(model, tensors))
+        runs = []
+        for raw in (True, False):  # False: Immich makes the numbers, npu_session only turns the layout
+            got.clear()
+            if not raw:
+                monkeypatch.setattr(npu.NpuGraph, "normalizes_input", False)
+            for what, image in (("visual", face_image), ("faces", face_image), ("ocr", square)):
+                assert (await predict(http, entries(what), image)).status_code == 200
+            from immich_ml.models.ocr.recognition import TextRecognizer
+
+            boxes = {"boxes": np.array([[[50, 50], [300, 60], [300, 95], [50, 85]], [[80, 200], [700, 200], [700, 230], [80, 230]]], np.float32),
+                     "scores": np.ones(2, np.float32)}
+            reader = TextRecognizer("PP-OCRv5_mobile", model_format=ModelFormat.NPU,
+                                    session=npu.NpuSession("PP-OCRv5_mobile", (ModelType.RECOGNITION, ModelTask.OCR)))
+            reader.widths, reader.loaded = npu.OCR_REC_WIDTHS, True
+            from immich_ml.schemas import TextRecognitionOptions
+
+            reader._predict(Image.open(io.BytesIO(text_image)).convert("RGB"), boxes, TextRecognitionOptions())
+            runs.append(list(got))
+        assert [m for m, _ in runs[0]] == [m for m, _ in runs[1]]
+        assert {m.rstrip("0123456789x") for m, _ in runs[0]} == {"clip_visual", "face_det", "face_rec", "ocr_det_", "ocr_rec_"}
+        for (model, (a,)), (_, (b,)) in zip(*runs):
+            assert a.dtype == b.dtype == np.float32 and np.array_equal(a, b), model
+
+    async def test_searchs_pixel_numbers_are_those_of_its_model(self, http, fake):
+        await predict(http, entries("visual"), jpeg(Image.new("RGB", (50, 50))))
+        cfg = json.loads(next(Path(main.settings.cache_folder).rglob("preprocess_cfg.json")).read_text())
+        assert cfg["mean"] == [0.5] * 3 and cfg["std"] == [0.5] * 3 and npu._HALF_255 == {"div": 255, "mul": 2.0, "sub": 1.0}
 
 
 # -- /ping, / and the response format ------------------------------------------------------------------------------
@@ -480,6 +538,27 @@ class TestStatus:
         assert data["tasks"]["typed search"]["errors"] == 2 and data["tasks"]["typed search"]["avg_ms"] is None
         assert [r["ok"] for r in data["recent"]] == [False, False]
         assert all(r["error"].startswith("HTTP 500") for r in data["recent"])
+
+    async def test_waiting_for_the_npu_is_told_apart_from_work(self, http, fake):
+        fake.delay, fake.wait_ms = 0.1, 80.0
+        await predict(http, entries("textual"), text="a")
+        data = (await http.get("/status.json")).json()
+        task, last = data["tasks"]["typed search"], data["recent"][0]
+        assert 80 <= last["wait_ms"] < 100 and last["work_ms"] >= 15
+        assert abs(last["wait_ms"] + last["work_ms"] - last["ms"]) < 0.3
+        assert abs(task["avg_wait_ms"] + task["avg_work_ms"] - task["avg_ms"]) < 0.3
+
+    async def test_waiting_for_a_thread_counts_as_waiting(self, http, fake):
+        await predict(http, entries("textual"), text="warm up")
+        status.stats = status.Stats()
+        main.thread_pool.shutdown()
+        main.thread_pool = timing.ThreadPoolExecutor(1)
+        fake.delay = 0.1
+        await asyncio.gather(*(predict(http, entries("textual"), text=f"t{i}") for i in range(4)))
+        recent = (await http.get("/status.json")).json()["recent"]
+        waits = sorted(r["wait_ms"] for r in recent)
+        assert waits[0] < 60 and waits[3] > 240  # one thread: the last one waits for the other three
+        assert all(r["work_ms"] < 200 for r in recent)
 
     async def test_only_the_last_20_are_kept(self, http):
         for i in range(25):

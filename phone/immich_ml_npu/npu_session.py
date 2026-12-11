@@ -15,7 +15,10 @@ Rules this file keeps (plan "Review Focus"):
 
 Socket protocol (owned by npu_server, not changed here): little-endian; request = u32 header_len, JSON
 {"model", "inputs": [{"shape", "dtype"}]}, raw tensors; response = u32 header_len, JSON
-{"ok", "error", "ms", "outputs": [{"name", "shape", "dtype"}]}, raw tensors.
+{"ok", "error", "ms", "wait_ms", "outputs": [{"name", "shape", "dtype"}]}, raw tensors.  ms = the NPU run, wait_ms = the wait for it.
+A text reader's request also has "reduce": "ctc": the answer is then the best class of each step (i32) and its softmax share (f32),
+not the 18385 logits of each step, which are up to 12 MB a line.
+Pictures go as bytes ("dtype": "u8", RGB) with "norm": how npu_server makes the model's numbers of them, the same as Immich would.
 """
 
 from __future__ import annotations
@@ -36,6 +39,7 @@ import numpy as np
 from fastapi import HTTPException
 from numpy.typing import NDArray
 
+from immich_ml import timing
 from immich_ml.config import clean_name, log, settings
 from immich_ml.schemas import ModelIdentity, ModelInput, ModelTask, ModelType, Shape
 
@@ -106,10 +110,17 @@ class Spec:
     dtype: str
     shape: tuple[int, ...]  # as the NPU takes it: NHWC for images
     outputs: tuple[tuple[int | None, ...], ...]  # None matches any size
+    reduce: str | None = None
+    norm: dict[str, Any] | None = None  # for a picture: (value / div) * mul - sub, see bytes_to_float in npu_server.cc
 
     @property
     def nchw(self) -> tuple[int, ...] | None:
         return (self.shape[0], self.shape[3], self.shape[1], self.shape[2]) if len(self.shape) == 4 else None
+
+
+# what Immich does to a pixel before ONNX Runtime; SigLIP2's 0.5/0.5 is checked against its preprocess_cfg.json by the tests
+_HALF: dict[str, Any] = {"mul": 1 / 127.5, "sub": 1.0}
+_HALF_255: dict[str, Any] = {"div": 255, "mul": 2.0, "sub": 1.0}
 
 
 def spec_for(identity: ModelIdentity, shape: Shape | None = None) -> Spec:
@@ -117,28 +128,35 @@ def spec_for(identity: ModelIdentity, shape: Shape | None = None) -> Spec:
     shape = shape or Shape(batch=1)
     match identity:
         case (ModelType.VISUAL, ModelTask.SEARCH):
-            return Spec("clip_visual", "f32", (1, 384, 384, 3), ((1, CLIP_DIM),))
+            return Spec("clip_visual", "f32", (1, 384, 384, 3), ((1, CLIP_DIM),), norm=_HALF_255)
         case (ModelType.TEXTUAL, ModelTask.SEARCH):
             return Spec("clip_textual", "i32", (1, CLIP_TOKENS), ((1, CLIP_DIM),))
         case (ModelType.DETECTION, ModelTask.FACIAL_RECOGNITION):
-            return Spec("face_det", "f32", (1, 640, 640, 3), FACE_DET_OUTPUTS)
+            return Spec("face_det", "f32", (1, 640, 640, 3), FACE_DET_OUTPUTS, norm={"mul": 1 / 128, "sub": 127.5 / 128})
         case (ModelType.RECOGNITION, ModelTask.FACIAL_RECOGNITION):
-            return Spec("face_rec", "f32", (1, 112, 112, 3), ((1, 512),))
+            return Spec("face_rec", "f32", (1, 112, 112, 3), ((1, 512),), norm=_HALF)
         case (ModelType.DETECTION, ModelTask.OCR):
             canvas = (shape.height, shape.width)
             if canvas not in OCR_DET_CANVASES:
                 raise NpuError(f"The NPU has no text detector for a {canvas[0]}x{canvas[1]} canvas")
-            return Spec(f"ocr_det_{canvas[0]}x{canvas[1]}", "f32", (1, *canvas, 3), ((1, 1, *canvas),))
+            return Spec(
+                f"ocr_det_{canvas[0]}x{canvas[1]}", "f32", (1, *canvas, 3), ((1, 1, *canvas),), norm=_HALF | {"bgr": True}
+            )
         case (ModelType.RECOGNITION, ModelTask.OCR):
             if shape.width not in OCR_REC_WIDTHS:
                 raise NpuError(f"The NPU has no text reader for width {shape.width}")
             return Spec(
-                f"ocr_rec_{shape.width}", "f32", (1, OCR_REC_HEIGHT, shape.width, 3), ((1, None, OCR_CLASSES),)
+                f"ocr_rec_{shape.width}",
+                "f32",
+                (1, OCR_REC_HEIGHT, shape.width, 3),
+                ((1, None), (1, None)),
+                "ctc",
+                _HALF | {"bgr": True, "pad127": True},
             )
     raise NpuError(f"The NPU has no model for {kind} / {task}")
 
 
-_DTYPES = {"f32": np.dtype("<f4"), "i32": np.dtype("<i4")}
+_DTYPES = {"f32": np.dtype("<f4"), "i32": np.dtype("<i4"), "u8": np.dtype("u1")}
 
 
 def _dtype_name(array: NDArray[Any]) -> str:
@@ -146,7 +164,9 @@ def _dtype_name(array: NDArray[Any]) -> str:
         return "f32"
     if array.dtype == np.int32:
         return "i32"
-    raise NpuError(f"The NPU takes float32 or int32 tensors, not {array.dtype}")
+    if array.dtype == np.uint8:
+        return "u8"
+    raise NpuError(f"The NPU takes float32, int32 or uint8 tensors, not {array.dtype}")
 
 
 class NpuClient:
@@ -273,10 +293,23 @@ class NpuClient:
                 arrays.append(np.frombuffer(self._read(conn, nbytes, deadline), dtype=dtype).reshape(shape))
         return header, arrays
 
-    def call(self, model: str, inputs: Sequence[NDArray[Any]]) -> tuple[dict[str, Any], list[NDArray[Any]]]:
+    def call(
+        self,
+        model: str,
+        inputs: Sequence[NDArray[Any]],
+        reduce: str | None = None,
+        norm: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], list[NDArray[Any]]]:
         """Runs `model`; returns the answer's header and tensors.  Raises NpuError whatever goes wrong."""
         header = json.dumps(
-            {"model": model, "inputs": [{"shape": list(a.shape), "dtype": _dtype_name(a)} for a in inputs]}
+            {
+                "model": model,
+                "inputs": [
+                    {"shape": list(a.shape), "dtype": _dtype_name(a)} | ({"norm": norm or {}} if a.dtype == np.uint8 else {})
+                    for a in inputs
+                ],
+            }
+            | ({"reduce": reduce} if reduce else {})
         ).encode()
         body = [np.ascontiguousarray(a, dtype=_DTYPES[_dtype_name(a)]).tobytes() for a in inputs]
         request = struct.pack("<I", len(header)) + header + b"".join(body)
@@ -298,11 +331,18 @@ class NpuClient:
             return result
         raise NpuError("The NPU service did not answer")  # not reachable: the second pass always raises or returns
 
-    def run(self, model: str, inputs: Sequence[NDArray[Any]]) -> list[NDArray[Any]]:
+    def run(
+        self,
+        model: str,
+        inputs: Sequence[NDArray[Any]],
+        reduce: str | None = None,
+        norm: dict[str, Any] | None = None,
+    ) -> list[NDArray[Any]]:
         """`call`, for a model that must answer: a refusal by the NPU service is an NpuError too."""
-        header, arrays = self.call(model, inputs)
+        header, arrays = self.call(model, inputs, reduce, norm)
         if not header["ok"]:
             raise NpuError(f"The NPU service refused {model}: {str(header.get('error') or 'no reason given')[:200]}")
+        timing.add(wait_ms=header.get("wait_ms"), npu_ms=header.get("ms"))
         return arrays
 
 
@@ -388,19 +428,22 @@ def download(model: Any) -> None:
 class NpuGraph:
     """One model of npu_server, in the shape of an ONNX Runtime session for Immich's model code."""
 
-    normalizes_input = False  # the NPU takes the tensors Immich prepares for ONNX, with their layout turned to NHWC
     edge_pad = True  # a text-detection canvas is padded by repeating the image's edge, not with a constant
 
     def __init__(self, spec: Spec, identity: ModelIdentity) -> None:
         self.spec = spec
         self.identity = identity
-        # the decoder of OCR picks "logits" (softmax on the host) by this name
-        out_name = "ctc_logits" if identity == (ModelType.RECOGNITION, ModelTask.OCR) else "output"
+        # Immich's OCR decoder goes by this name: it gets the best classes and their shares, ready made
+        out_name = "ctc_indices" if identity == (ModelType.RECOGNITION, ModelTask.OCR) else "output"
         self._inputs = [Node("text" if spec.dtype == "i32" else "input", spec.shape)]
         self._outputs = [
             Node(out_name if i == 0 else f"{out_name}_{i}", tuple(d or 0 for d in shape))
             for i, shape in enumerate(spec.outputs)
         ]
+
+    @property
+    def normalizes_input(self) -> bool:
+        return self.spec.norm is not None  # Immich then hands over the picture's bytes, NHWC and RGB
 
     def get_inputs(self) -> Sequence[Node]:
         return self._inputs
@@ -418,6 +461,10 @@ class NpuGraph:
 
     def _layout(self, array: NDArray[Any]) -> NDArray[Any]:
         spec = self.spec
+        if array.dtype == np.uint8 and spec.norm is not None:
+            if tuple(array.shape) == spec.shape:
+                return array
+            raise NpuError(f"Model {spec.model} takes a {list(spec.shape)} picture, not {list(array.shape)}")
         if array.dtype != np.dtype(np.float32 if spec.dtype == "f32" else np.int32):
             raise NpuError(f"Model {spec.model} takes {spec.dtype} data, not {array.dtype}")
         if tuple(array.shape) == spec.shape:
@@ -435,15 +482,21 @@ class NpuGraph:
         feed = list(input_feed.values())
         if len(feed) != 1:
             raise NpuError(f"Model {self.spec.model} takes one input, not {len(feed)}")
-        arrays = client.run(self.spec.model, [self._layout(feed[0])])
+        arrays = client.run(self.spec.model, [self._layout(feed[0])], self.spec.reduce, self.spec.norm)
         expected = self.spec.outputs
         if len(arrays) != len(expected):
             raise NpuError(f"Model {self.spec.model} returned {len(arrays)} outputs, not {len(expected)}")
         for array, want in zip(arrays, expected):
             if array.ndim != len(want) or any(w is not None and w != got for w, got in zip(want, array.shape)):
                 raise NpuError(f"Model {self.spec.model} returned a {list(array.shape)} output, not {list(want)}")
+            if self.spec.reduce and array is arrays[0]:
+                if array.dtype.kind != "i" or array.size == 0 or array.min() < 0 or array.max() >= OCR_CLASSES:
+                    raise NpuError(f"Model {self.spec.model} returned characters that do not exist")
+                continue
             if array.dtype.kind != "f" or array.size == 0 or not np.isfinite(array).all():
                 raise NpuError(f"Model {self.spec.model} returned an empty or invalid output")
+        if self.spec.reduce and (arrays[0].shape != arrays[1].shape or arrays[1].min() < 0 or arrays[1].max() > 1.001):
+            raise NpuError(f"Model {self.spec.model} returned shares that do not fit its characters")
         return arrays  # type: ignore[return-value]
 
 

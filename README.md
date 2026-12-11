@@ -21,6 +21,25 @@ A few caveats on the numbers:
 - **Pi 4 numbers are rough estimates:** I haven't actually benchmarked a Pi 4 here, just assumed it's 5–10x slower than the laptop (roughly 25–50s per photo).
 - **Text-heavy images are the bottleneck:** An image with 19 lines of text took 1.5s on the phone. A different text-heavy image took 0.95s on the laptop, so the CPU can actually beat the NPU when there's a lot of text to parse.
 
+The table was measured before the optimizations below.
+
+## Optimizations
+
+Measured on the phone over Wi-Fi with public, text-heavy pictures (half of them mostly menus and signs), so photos with little text gain less. Text, boxes, faces and search results were identical before and after.
+
+| Change | Before | After | Needs root |
+|---|---|---|---|
+| `npu_server` pinned to CPU cores 4-7, instead of Android's 0-5 | 899 ms per picture in an import, 2014 ms one task at a time | 648 ms, 1191 ms | **yes** |
+| OCR lines return the best character per step, not 18,385 scores (up to 12 MB a line) | 634 ms OCR per picture with text | 532 ms | no |
+| Pictures go to `npu_server` as bytes, not floats (a quarter of the data) | | about 18 ms less per picture for all three tasks | no |
+| Results are read and checked off the thread that feeds the NPU | | not measured on its own | no |
+
+The last two together: 601 to 575 ms per picture in an import, 1270 to 1244 ms one task at a time. That is close to the noise between runs.
+
+- **Root:** only the pinning uses it, for `npu_server` (cores 4-7) and for the ML service (cores 6-7), through `su` (Magisk) at every start. Without root everything still works, but unpinned and clearly slower.
+- **Waiting and work apart:** `/status` splits each time into waiting (for a thread or the NPU) and work. When many photos arrive at once the waiting grows, not the work.
+- **Tried, no gain:** grouping requests by task. Changing the model between requests costs nothing measurable (`tools/bench_switch.py`).
+
 ## Accuracy
 
 Tested against the stock CPU models on 200 public photos:
@@ -42,7 +61,7 @@ Immich -> phone:3003 -> Immich ML 3.4.2 (patched, Debian in proot)
 ```
 
 - **Strict NPU-only execution:** Models never fall back to the phone's CPU. If the NPU hangs or errors out, `/ping` fails so Immich cleanly routes requests to the next ML server in your list.
-- **Monitoring:** Hit `/status` to see incoming requests from Immich.
+- **Monitoring:** Hit `/status` to see incoming requests from Immich, and how long they waited and worked.
 
 ## Versions
 

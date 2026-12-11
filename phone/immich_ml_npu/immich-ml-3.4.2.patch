@@ -1,8 +1,16 @@
 diff --git a/immich_ml/main.py b/immich_ml/main.py
-index 68c7e01..a73f2a1 100644
+index 68c7e01..7909066 100644
 --- a/immich_ml/main.py
 +++ b/immich_ml/main.py
-@@ -20,11 +20,13 @@ from starlette.formparsers import MultiPartParser
+@@ -3,7 +3,6 @@ import gc
+ import os
+ import signal
+ import time
+-from concurrent.futures import ThreadPoolExecutor
+ from contextlib import asynccontextmanager
+ from functools import partial
+ from typing import Any, AsyncGenerator, Callable
+@@ -20,11 +19,14 @@ from starlette.formparsers import MultiPartParser
  from immich_ml import allocator
  from immich_ml.models.base import InferenceModel
  from immich_ml.models.transforms import decode_pil
@@ -13,6 +21,7 @@ index 68c7e01..a73f2a1 100644
  from .models.base import InferenceEntry
  from .models.cache import ModelCache
 +from . import status
++from .timing import ThreadPoolExecutor
  from .pipeline import Clip, FacialRecognition, Ocr, PipelineRequest, Slot
  from .schemas import (
      FaceDetectionOptions,
@@ -96,28 +105,19 @@ index 66dc102..1754003 100644
              return ModelFormat.RKNN
          elif immich_ml.sessions.ann.loader.is_available and settings.ann:
 diff --git a/immich_ml/models/ocr/detection.py b/immich_ml/models/ocr/detection.py
-index 5c93210..372ed12 100644
+index 5c93210..d3cf5d6 100644
 --- a/immich_ml/models/ocr/detection.py
 +++ b/immich_ml/models/ocr/detection.py
-@@ -82,13 +82,17 @@ class TextDetector(TextModel[TextDetectionOptions]):
+@@ -79,6 +79,9 @@ class TextDetector(TextModel[TextDetectionOptions]):
+                 return session, array[None], content
+             image = np.zeros((1, height, width, 3), dtype=np.uint8)  # what is left of the canvas stays black
+             image[0, :content_h, :content_w] = array
++            if getattr(session, "edge_pad", False):  # the NPU's fixed canvas: the image's edge goes on into what is left
++                image[0, content_h:, :content_w] = array[-1:]
++                image[0, :, content_w:] = image[0, :, content_w - 1 : content_w]
              return session, image, content
          # reverse plane order gets the BGR swap and the CHW transpose for free
          out = np.empty((1, 3, height, width), dtype=np.float32)
--        if canvas != content:  # -1.0 is what the graph would have made of a black pixel
-+        edge = getattr(session, "edge_pad", False)  # the NPU's fixed canvas: no strip the image does not continue into
-+        if canvas != content and not edge:  # -1.0 is what the graph would have made of a black pixel
-             out[0, :, content_h:] = -1.0
-             out[0, :, :content_h, content_w:] = -1.0
-         for channel in range(3):
-             plane = out[0, 2 - channel, :content_h, :content_w]
-             np.multiply(array[:, :, channel], self.scale, out=plane)
-             plane -= 1.0
-+        if canvas != content and edge:
-+            out[0, :, content_h:, :content_w] = out[0, :, content_h - 1 : content_h, :content_w]
-+            out[0, :, :, content_w:] = out[0, :, :, content_w - 1 : content_w]
-         return session, out, content
- 
-     @staticmethod
 diff --git a/immich_ml/models/ocr/legacy.py b/immich_ml/models/ocr/legacy.py
 index 61a74ba..cb89a0c 100644
 --- a/immich_ml/models/ocr/legacy.py
