@@ -57,6 +57,15 @@ def build_tree(dest: Path) -> None:
     shutil.copy(APP / "npu_charset.txt", dest / "immich_ml" / "sessions" / "npu_charset.txt")
     shutil.copy(APP / "status.py", dest / "immich_ml" / "status.py")
     shutil.copy(APP / "timing.py", dest / "immich_ml" / "timing.py")
+    shutil.copy(APP / "fastresize.py", dest / "immich_ml" / "fastresize.py")
+    shutil.copy(APP / "decoded.py", dest / "immich_ml" / "decoded.py")
+    compiler = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    if compiler:  # no compiler: the library is missing and Pillow resizes (a test says so)
+        subprocess.run(
+            [compiler, "-O2", "-shared", "-fPIC", "-nostdlib", "-ffreestanding", "-fno-stack-protector",
+             str(APP / "fastresize.c"), "-o", str(dest / "immich_ml" / "libfastresize.so")],
+            check=True,
+        )
 
 
 def windows_shims() -> None:

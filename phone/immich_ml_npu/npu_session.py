@@ -18,13 +18,18 @@ Socket protocol (owned by npu_server, not changed here): little-endian; request 
 {"ok", "error", "ms", "wait_ms", "outputs": [{"name", "shape", "dtype"}]}, raw tensors.  ms = the NPU run, wait_ms = the wait for it.
 A text reader's request also has "reduce": "ctc": the answer is then the best class of each step (i32) and its softmax share (f32),
 not the 18385 logits of each step, which are up to 12 MB a line.
+On a Unix socket each connection first passes a memory file (memfd, sealed against shrinking) with {"model": "_shm"}: both sides map it, a request
+then has "offset" in each input and carries no tensor bytes, and the answer's outputs have "offset" too.  A refusal (or an older npu_server)
+leaves that connection on the socket transfer described above, which stays valid for every request.
 Pictures go as bytes ("dtype": "u8", RGB) with "norm": how npu_server makes the model's numbers of them, the same as Immich would.
 """
 
 from __future__ import annotations
 
+import fcntl
 import json
 import math
+import mmap
 import os
 import socket
 import struct
@@ -53,6 +58,9 @@ HEALTH_CACHE_S = 5.0
 MAX_HEADER = 64 * 1024
 MAX_PAYLOAD = 256 * 1024 * 1024
 IDLE_CONNECTIONS = 8
+_SHM_ON = os.environ.get("MACHINE_LEARNING_NPU_SHM", "1").lower() not in _OFF and hasattr(os, "memfd_create")
+F_ADD_SEALS, F_SEAL_SEAL, F_SEAL_SHRINK, F_SEAL_GROW = 1033, 1, 2, 4  # Linux values; Python's fcntl lacks them before 3.14
+SHM_SIZE = 8 << 20  # address space only: pages exist once used, up to the largest request or answer (3.3 MB, 4.3 MB) of the connection
 
 # the only models the NPU has, by task; any other name is an error rather than a different model's output
 SUPPORTED: dict[ModelTask, str] = {
@@ -90,6 +98,23 @@ class NpuError(HTTPException):
     def __init__(self, message: str) -> None:
         super().__init__(500, message)
         self.message = message
+
+
+class _Conn:
+    """A socket to npu_server and, if it took one, the memory file that both sides map."""
+
+    def __init__(self, sock: socket.socket) -> None:
+        self.sock = sock
+        self.mem: mmap.mmap | None = None
+
+    def close(self) -> None:
+        self.sock.close()
+        if self.mem is not None:
+            try:
+                self.mem.close()
+            except BufferError:  # a view is still alive: the mapping goes with it
+                pass
+            self.mem = None
 
 
 class _StaleConnection(Exception):
@@ -175,12 +200,12 @@ class NpuClient:
     def __init__(self, address: str | None = None, timeout_s: float = TIMEOUT_S) -> None:
         self.address = address or os.environ.get("MACHINE_LEARNING_NPU_SOCKET", DEFAULT_SOCKET)
         self.timeout_s = timeout_s
-        self._idle: list[socket.socket] = []
+        self._idle: list[_Conn] = []
         self._lock = threading.Lock()
 
     # -- connections -------------------------------------------------------------------------------------------
 
-    def _connect(self, deadline: float) -> socket.socket:
+    def _connect(self, deadline: float) -> _Conn:
         try:
             # "tcp:host:port" exists for tests on machines without Unix sockets; the service uses a path
             if self.address.startswith("tcp:"):
@@ -200,15 +225,61 @@ class NpuClient:
         except OSError as e:  # FileNotFoundError and ConnectionRefusedError among them: the NPU service is not up
             conn.close()
             raise NpuError(f"The NPU service is not running ({type(e).__name__} on {self.address})") from None
-        return conn
+        link = _Conn(conn)
+        if _SHM_ON and conn.family == socket.AF_UNIX:
+            try:
+                self._pass_memory(link, deadline)
+            except BaseException:
+                link.close()
+                raise
+        return link
 
-    def _take(self, deadline: float) -> tuple[socket.socket, bool]:
+    def _pass_memory(self, link: _Conn, deadline: float) -> None:
+        """Offers npu_server a memory file.  Whatever it answers other than ok, the connection goes on without one."""
+        try:
+            fd = os.memfd_create("npu", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        except OSError:
+            return
+        try:
+            os.ftruncate(fd, SHM_SIZE)
+            fcntl.fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL)
+            mem = mmap.mmap(fd, SHM_SIZE)
+            header = b'{"model":"_shm","inputs":[]}'
+            link.sock.settimeout(max(deadline - time.monotonic(), 0.001))
+            try:
+                socket.send_fds(link.sock, [struct.pack("<I", len(header)) + header], [fd])
+            except OSError as e:
+                mem.close()
+                raise NpuError(f"The connection to the NPU broke ({type(e).__name__})") from None
+        except OSError:  # no memory file on this system: the socket transfer it is
+            return
+        finally:
+            os.close(fd)  # the mapping and npu_server keep the file
+        try:
+            (header_len,) = struct.unpack("<I", self._read(link.sock, 4, deadline))
+            if not 2 <= header_len <= MAX_HEADER:
+                raise NpuError(f"The NPU answered with a header of {header_len} bytes")
+            answer = json.loads(bytes(self._read(link.sock, header_len, deadline)))
+            if not isinstance(answer.get("ok"), bool):
+                raise ValueError("wrong types")
+        except (ValueError, AttributeError):
+            mem.close()
+            raise NpuError("The NPU answered with a header that is not valid") from None
+        except BaseException:
+            mem.close()
+            raise
+        if answer["ok"]:
+            link.mem = mem
+        else:
+            mem.close()
+
+    def _take(self, deadline: float) -> tuple[_Conn, bool]:
         with self._lock:
             if self._idle:
                 return self._idle.pop(), True
         return self._connect(deadline), False
 
-    def _give_back(self, conn: socket.socket) -> None:
+    def _give_back(self, conn: _Conn) -> None:
         with self._lock:
             if len(self._idle) < IDLE_CONNECTIONS:
                 self._idle.append(conn)
@@ -247,14 +318,23 @@ class NpuClient:
         return buffer
 
     def _exchange(
-        self, conn: socket.socket, request: bytes, deadline: float
+        self, conn: _Conn, request: bytes | None, deadline: float, header: bytes, inputs: Sequence[NDArray[Any]] | None
     ) -> tuple[dict[str, Any], list[NDArray[Any]]]:
+        """One request and its answer.  `request` is the whole message for the socket transfer; with `inputs`, the
+        tensors go into the memory file and `header` (which has their offsets) is all that is sent."""
+        sock = conn.sock
         left = deadline - time.monotonic()
         if left <= 0:
             raise NpuError(f"The NPU did not answer within {self.timeout_s:g} s")
-        conn.settimeout(left)
+        sock.settimeout(left)
+        if inputs is not None:
+            offset = 0
+            for a in inputs:  # the header was made with these offsets
+                np.copyto(np.ndarray(a.shape, a.dtype, buffer=conn.mem, offset=offset), a)
+                offset += (a.nbytes + 15) & ~15
+            request = struct.pack("<I", len(header)) + header
         try:
-            conn.sendall(request)  # the timeout bounds the whole send
+            sock.sendall(request)  # the timeout bounds the whole send
         except TimeoutError:
             raise NpuError(f"The NPU did not take the request within {self.timeout_s:g} s") from None
         except OSError as e:
@@ -262,12 +342,12 @@ class NpuClient:
                 raise _StaleConnection from None
             raise NpuError(f"The connection to the NPU broke ({type(e).__name__})") from None
 
-        (header_len,) = struct.unpack("<I", self._read(conn, 4, deadline, first=True))
+        (header_len,) = struct.unpack("<I", self._read(sock, 4, deadline, first=True))
         if not 2 <= header_len <= MAX_HEADER:
             raise NpuError(f"The NPU answered with a header of {header_len} bytes")
         try:
-            header = json.loads(bytes(self._read(conn, header_len, deadline)))
-            ok, outputs = header["ok"], header.get("outputs") or []
+            answer = json.loads(bytes(self._read(sock, header_len, deadline)))
+            ok, outputs = answer["ok"], answer.get("outputs") or []
             if not isinstance(ok, bool) or not isinstance(outputs, list):
                 raise ValueError("wrong types")
         except (ValueError, KeyError, TypeError):
@@ -282,16 +362,26 @@ class NpuClient:
                     shape, dtype = tuple(int(n) for n in out["shape"]), _DTYPES[out["dtype"]]
                     if any(n < 0 for n in shape):
                         raise ValueError("negative size")
+                    where = out.get("offset")
+                    if where is not None and (
+                        conn.mem is None or not isinstance(where, int) or isinstance(where, bool) or where < 0 or where % 4
+                    ):
+                        raise ValueError("no such place")
                 except (KeyError, ValueError, TypeError):
                     raise NpuError("The NPU described an output that is not valid") from None
                 nbytes = math.prod(shape) * dtype.itemsize
                 total += nbytes
                 if total > MAX_PAYLOAD:
                     raise NpuError("The NPU answered with more data than any model produces")
-                plan.append((shape, dtype, nbytes))
-            for shape, dtype, nbytes in plan:
-                arrays.append(np.frombuffer(self._read(conn, nbytes, deadline), dtype=dtype).reshape(shape))
-        return header, arrays
+                if where is not None and where + nbytes > SHM_SIZE:
+                    raise NpuError("The NPU described an output outside the shared memory")
+                plan.append((shape, dtype, nbytes, where))
+            for shape, dtype, nbytes, where in plan:
+                if where is None:
+                    arrays.append(np.frombuffer(self._read(sock, nbytes, deadline), dtype=dtype).reshape(shape))
+                else:  # copied out: the next request on this connection writes to the same place
+                    arrays.append(np.ndarray(shape, dtype, buffer=conn.mem, offset=where).copy())
+        return answer, arrays
 
     def call(
         self,
@@ -301,23 +391,30 @@ class NpuClient:
         norm: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], list[NDArray[Any]]]:
         """Runs `model`; returns the answer's header and tensors.  Raises NpuError whatever goes wrong."""
-        header = json.dumps(
-            {
-                "model": model,
-                "inputs": [
-                    {"shape": list(a.shape), "dtype": _dtype_name(a)} | ({"norm": norm or {}} if a.dtype == np.uint8 else {})
-                    for a in inputs
-                ],
-            }
-            | ({"reduce": reduce} if reduce else {})
+        specs = [
+            {"shape": list(a.shape), "dtype": _dtype_name(a)} | ({"norm": norm or {}} if a.dtype == np.uint8 else {})
+            for a in inputs
+        ]
+        extra = {"reduce": reduce} if reduce else {}
+        arrays = [np.ascontiguousarray(a, dtype=_DTYPES[_dtype_name(a)]) for a in inputs]
+        sizes = [(a.nbytes + 15) & ~15 for a in arrays]
+        plain: bytes | None = None
+        header = json.dumps({"model": model, "inputs": specs} | extra).encode()
+        fits = sum(sizes) <= SHM_SIZE
+        offsets = [sum(sizes[:i]) for i in range(len(sizes))]
+        shm_header = json.dumps(
+            {"model": model, "inputs": [spec | {"offset": off} for spec, off in zip(specs, offsets)]} | extra
         ).encode()
-        body = [np.ascontiguousarray(a, dtype=_DTYPES[_dtype_name(a)]).tobytes() for a in inputs]
-        request = struct.pack("<I", len(header)) + header + b"".join(body)
         deadline = time.monotonic() + self.timeout_s
         for attempt in range(2):
             conn, reused = self._take(deadline)
             try:
-                result = self._exchange(conn, request, deadline)
+                if conn.mem is not None and fits and arrays:
+                    result = self._exchange(conn, None, deadline, shm_header, arrays)
+                else:
+                    if plain is None:
+                        plain = struct.pack("<I", len(header)) + header + b"".join(a.tobytes() for a in arrays)
+                    result = self._exchange(conn, plain, deadline, header, None)
             except _StaleConnection:
                 conn.close()  # a pooled connection the service had dropped (it restarted): one more try, fresh
                 if reused and attempt == 0:

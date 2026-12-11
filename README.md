@@ -36,9 +36,21 @@ Measured on the phone over Wi-Fi with public, text-heavy pictures (half of them 
 
 The last two together: 601 to 575 ms per picture in an import, 1270 to 1244 ms one task at a time. That is close to the noise between runs.
 
+A second round, compared by switching between both versions six times (three rounds each, 120 pictures per round):
+
+| Change | Before | After | Needs root |
+|---|---|---|---|
+| Shared memory between the ML service and `npu_server`, instead of copying through a socket | 22.2 ms around finding text, 13.8 ms around finding faces | 3.5 ms, 1.7 ms | no |
+| A JPEG that photo search, faces and OCR all ask for is opened once | three times about 20 ms | once | no |
+| Best characters picked with NEON | 2.1 ms for a long line | 0.7 ms | no |
+| Pictures shrunk with NEON, same pixels as Pillow | 24 ms for OCR | 16 ms | no |
+
+Together: 645 to 594 ms per picture in an import, 1332 to 1155 ms one task at a time, OCR 672 to 512 ms. The first round ran on a rested phone; without it the import gains 4%, not 8%. The NPU is busy about 90% of an import, so little more can be gained outside it.
+
 - **Root:** only the pinning uses it, for `npu_server` (cores 4-7) and for the ML service (cores 6-7), through `su` (Magisk) at every start. Without root everything still works, but unpinned and clearly slower.
 - **Waiting and work apart:** `/status` splits each time into waiting (for a thread or the NPU) and work. When many photos arrive at once the waiting grows, not the work.
 - **Tried, no gain:** grouping requests by task. Changing the model between requests costs nothing measurable (`tools/bench_switch.py`).
+- **Tried, too little gain:** faces and text finding on the phone's GPU next to the NPU. 6% faster at first, 1% under sustained load, because photo search takes three quarters of the NPU time and slows down while the GPU works. Text reading does not run on the GPU.
 
 ## Accuracy
 

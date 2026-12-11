@@ -23,6 +23,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <errno.h>
+#include <float.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -39,6 +40,11 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#if defined(__ARM_NEON) && !defined(NPU_NO_NEON)
+#include <arm_neon.h>
+#define NPU_NEON 1
+#endif
 
 #include "tensorflow/lite/core/c/c_api.h"
 #include "tensorflow/lite/core/c/c_api_experimental.h"
@@ -96,6 +102,47 @@ static void slog(const char* f, ...) {
   slog("FATAL exit %d: %s", code, b);
   _exit(code);
 }
+
+// ------------------------------------------------------------------------------------------------ buffers
+// Tensors are copied through a few buffers that are kept and handed on, not allocated and zero-filled for each request: at most
+// kPoolKeep of them and kPoolBytes in all stay between requests (about the largest picture of the three busiest connections).
+struct Buf { std::unique_ptr<uint8_t[]> p; size_t cap = 0; };
+static std::mutex g_pool_mu;
+static std::vector<Buf> g_pool;
+static const size_t kPoolKeep = 6, kPoolBytes = 40u << 20;
+struct PooledBuf {
+  Buf b;
+  PooledBuf() {}
+  explicit PooledBuf(size_t n) {
+    {
+      std::lock_guard<std::mutex> l(g_pool_mu);
+      size_t pick = g_pool.size();
+      for (size_t i = 0; i < g_pool.size(); i++)
+        if (g_pool[i].cap >= n && (pick == g_pool.size() || g_pool[i].cap < g_pool[pick].cap)) pick = i;
+      if (pick < g_pool.size()) { b = std::move(g_pool[pick]); g_pool.erase(g_pool.begin() + pick); return; }
+    }
+    b.cap = (n + 65535) & ~(size_t)65535;
+    b.p.reset(new uint8_t[b.cap]);  // not zeroed
+  }
+  PooledBuf(PooledBuf&&) = default;
+  PooledBuf& operator=(PooledBuf&& o) { give_back(); b = std::move(o.b); return *this; }
+  ~PooledBuf() { give_back(); }
+  uint8_t* data() const { return b.p.get(); }
+  void give_back() {
+    if (!b.p) return;
+    std::lock_guard<std::mutex> l(g_pool_mu);
+    g_pool.push_back(std::move(b));
+    size_t total = 0;
+    for (auto& x : g_pool) total += x.cap;
+    while (g_pool.size() > kPoolKeep || total > kPoolBytes) {
+      size_t drop = 0;  // the smallest when there are too many, the largest when they are too big
+      for (size_t i = 1; i < g_pool.size(); i++)
+        if (g_pool.size() > kPoolKeep ? g_pool[i].cap < g_pool[drop].cap : g_pool[i].cap > g_pool[drop].cap) drop = i;
+      total -= g_pool[drop].cap;
+      g_pool.erase(g_pool.begin() + drop);
+    }
+  }
+};
 
 // ------------------------------------------------------------------------------------------------ tiny JSON
 struct Json {
@@ -407,7 +454,6 @@ static void bytes_to_float(const uint8_t* in, int64_t H, int64_t W, const Norm& 
 }
 
 struct RunResult {
-  std::vector<std::vector<uint8_t>> out;
   std::string err;  // non-empty: request error (not fatal)
   double ms = 0;
 };
@@ -417,7 +463,7 @@ static std::string g_test_delay_model, g_test_nan_model, g_test_badref_model;
 static std::atomic<bool> g_test_armed{false};  // set after READY so the start-up canaries are not touched
 static bool ctc_best(const float* x, int64_t C, int64_t T, int32_t* index, float* share);
 static void run_model(Model& m, const uint8_t* in, size_t in_len, RunResult& r, bool is_canary = false) {
-  std::vector<float> emb;
+  static thread_local std::vector<float> emb;
   const void* cur = in;
   if (m.embed) {
     const int32_t* ids = (const int32_t*)in;
@@ -444,79 +490,148 @@ static void run_model(Model& m, const uint8_t* in, size_t in_len, RunResult& r, 
   g_run_start_ns = 0;
   r.ms = now_ms() - t0;
 }
-// copies the result of the last run out of the model's memory and checks it; on the connection's thread, so the NPU can go on
-static void read_result(Model& m, RunResult& r, bool is_canary = false, bool ctc = false) {
+// Where the outputs of an answer go, in one block: each starts on a multiple of 16.
+struct OutLayout { std::vector<size_t> off, len; size_t total = 0; };
+static OutLayout out_layout(const Model& m, bool ctc) {
+  OutLayout L;
+  auto add = [&](size_t n) { L.off.push_back(L.total); L.len.push_back(n); L.total += (n + 15) & ~(size_t)15; };
+  if (ctc) { add(m.outs[0].shape[1] * 4); add(m.outs[0].shape[1] * 4); }
+  else for (auto& o : m.outs) add((size_t)prod(o.shape) * 4);
+  return L;
+}
+// copies and checks in one pass; false when a value is NaN or infinite
+static bool copy_finite(const float* s, float* d, size_t n) {
+  int bad = 0;
+  for (size_t i = 0; i < n; i++) { float v = s[i]; d[i] = v; bad |= !(fabsf(v) <= FLT_MAX); }
+  return !bad;
+}
+// Copies the result of the last run out of the model's memory into `base` (laid out as `L`) and checks it; on the connection's thread,
+// so the NPU can go on.  `base` may be memory that the client can change at any moment: nothing that is checked or computed is read back
+// from it.
+static void read_result(Model& m, uint8_t* base, const OutLayout& L, bool is_canary = false, bool ctc = false) {
   Piece& last = m.pieces.back();
-  r.out.clear();
   if (ctc) {  // the reader's answer instead of every class of every step: 8 bytes per step, not 73540
     const OutSpec& o = m.outs[0];
     const TfLiteTensor* t = TfLiteInterpreterGetOutputTensor(last.it, o.tfl_index);
     int64_t T = o.shape[1], C = o.shape[2];
     if (TfLiteTensorByteSize(t) != (size_t)(C * T) * 4) die(2, "output size mismatch in %s", m.name.c_str());
-    r.out.assign(2, std::vector<uint8_t>(T * 4));
-    bool fine = ctc_best((const float*)TfLiteTensorData(t), C, T, (int32_t*)r.out[0].data(), (float*)r.out[1].data());
+    std::vector<int32_t> index(T);
+    std::vector<float> share(T);
+    bool fine = ctc_best((const float*)TfLiteTensorData(t), C, T, index.data(), share.data());
     if (!fine || (g_test_armed && m.name == g_test_nan_model)) die(1, "non-finite value in the output of %s; not answering", m.name.c_str());
+    memcpy(base + L.off[0], index.data(), T * 4);
+    memcpy(base + L.off[1], share.data(), T * 4);
     return;
   }
-  for (auto& o : m.outs) {
+  for (size_t oi = 0; oi < m.outs.size(); oi++) {
+    const OutSpec& o = m.outs[oi];
     const TfLiteTensor* t = TfLiteInterpreterGetOutputTensor(last.it, o.tfl_index);
     size_t bytes = TfLiteTensorByteSize(t);
-    if (bytes != (size_t)prod(o.shape) * 4) die(2, "output size mismatch in %s: tensor %d has %zu bytes, declared %s", m.name.c_str(), o.tfl_index, bytes, shape_str(o.shape).c_str());
-    std::vector<uint8_t> v(bytes);
+    if (bytes != L.len[oi]) die(2, "output size mismatch in %s: tensor %d has %zu bytes, declared %s", m.name.c_str(), o.tfl_index, bytes, shape_str(o.shape).c_str());
     const float* src = (const float*)TfLiteTensorData(t);
-    float* dst = (float*)v.data();
+    // an embedding is finished (zero check, normalising) in memory of our own and then copied
+    bool emb = oi == 0 && (m.l2 || m.name.compare(0, 5, "clip_") == 0 || m.name == "face_rec");
+    std::vector<uint8_t> own(emb ? bytes : 0);
+    float* dst = (float*)(emb ? own.data() : base + L.off[oi]);
+    size_t n = bytes / 4;
+    bool fine = true;
     if (o.transpose_ct) {  // tflite [1,C,T] -> [1,T,C]
       int64_t C = o.shape[2], T = o.shape[1];
+      int bad = 0;
       for (int64_t c = 0; c < C; c++)
-        for (int64_t tt = 0; tt < T; tt++) dst[tt * C + c] = src[c * T + tt];
-    } else memcpy(dst, src, bytes);
-    r.out.push_back(std::move(v));
-  }
-  if (!is_canary && g_test_armed && m.name == g_test_nan_model) { slog("TEST OPTION: fake NaN in the output of %s", m.name.c_str()); ((float*)r.out[0].data())[0] = NAN; }
-  for (size_t oi = 0; oi < r.out.size(); oi++) {  // never answer with NaN/Inf
-    const float* x = (const float*)r.out[oi].data();
-    size_t n = r.out[oi].size() / 4;
-    for (size_t i = 0; i < n; i++)
-      if (!std::isfinite(x[i])) die(1, "non-finite value (%f) in output %zu of %s at element %zu; not answering", x[i], oi, m.name.c_str(), i);
-  }
-  if (m.l2 || m.name.compare(0, 5, "clip_") == 0 || m.name == "face_rec") {  // embeddings: an all-zero vector is a failed run
-    const float* x = (const float*)r.out[0].data();
-    size_t n = r.out[0].size() / 4;
-    double s0 = 0;
-    for (size_t i = 0; i < n; i++) s0 += (double)x[i] * x[i];
-    if (!(s0 > 0)) die(1, "zero-norm embedding from %s; not answering", m.name.c_str());
-  }
-  if (m.l2) {
-    float* x = (float*)r.out[0].data();
-    size_t n = r.out[0].size() / 4;
-    double s = 0;
-    for (size_t i = 0; i < n; i++) s += (double)x[i] * x[i];
-    double inv = 1.0 / std::max(sqrt(s), 1e-12);
-    for (size_t i = 0; i < n; i++) x[i] = (float)(x[i] * inv);
+        for (int64_t tt = 0; tt < T; tt++) { float v = src[c * T + tt]; dst[tt * C + c] = v; bad |= !(fabsf(v) <= FLT_MAX); }
+      fine = !bad;
+    } else fine = copy_finite(src, dst, n);
+    if (!is_canary && g_test_armed && m.name == g_test_nan_model && oi == 0) { slog("TEST OPTION: fake NaN in the output of %s", m.name.c_str()); fine = false; }
+    if (!fine) {  // never answer with NaN/Inf
+      size_t i = 0;
+      while (i < n && std::isfinite(src[i])) i++;
+      die(1, "non-finite value (%f) in output %zu of %s at element %zu; not answering", i < n ? src[i] : NAN, oi, m.name.c_str(), i);
+    }
+    if (emb) {
+      double s0 = 0;
+      for (size_t i = 0; i < n; i++) s0 += (double)dst[i] * dst[i];
+      if (!(s0 > 0)) die(1, "zero-norm embedding from %s; not answering", m.name.c_str());  // an all-zero vector is a failed run
+      if (m.l2) {
+        double inv = 1.0 / std::max(sqrt(s0), 1e-12);
+        for (size_t i = 0; i < n; i++) dst[i] = (float)(dst[i] * inv);
+      }
+      memcpy(base + L.off[oi], own.data(), bytes);
+    }
   }
 }
 
 // What a greedy CTC reader needs of the logits [C][T] (class by class, as the NPU writes them): per step the best class and, where a
 // character is read there (not blank = class 0, not a repeat of the step before), its softmax share, summed like Immich does over the
-// classes within 16 of the best; 0 elsewhere.  Returns false when a logit is not finite.
+// classes within 16 of the best; 0 elsewhere.  The sum is made only for those steps, class by class in the same order, with the
+// same expf.  Returns false when a logit is not finite.
 static bool ctc_best(const float* x, int64_t C, int64_t T, int32_t* index, float* share) {
   std::vector<float> best(x, x + T), sum(T, 0.f);
   std::fill(index, index + T, 0);
   int bad = 0;
+  int64_t t4 = 0;
+#ifdef NPU_NEON
+  t4 = T & ~(int64_t)3;
+  uint32x4_t fine = vdupq_n_u32(~0u);
+  const float32x4_t limit = vdupq_n_f32(3.4e38f);
   for (int64_t c = 0; c < C; c++) {
     const float* row = x + c * T;
-    for (int64_t t = 0; t < T; t++) {
-      bad |= !(fabsf(row[t]) <= 3.4e38f);
-      if (row[t] > best[t]) { best[t] = row[t]; index[t] = (int32_t)c; }
+    const int32x4_t cv = vdupq_n_s32((int32_t)c);
+    for (int64_t t = 0; t < t4; t += 4) {
+      float32x4_t v = vld1q_f32(row + t);
+      fine = vandq_u32(fine, vcaleq_f32(v, limit));
+      float32x4_t b = vld1q_f32(&best[t]);
+      uint32x4_t gt = vcgtq_f32(v, b);
+      if (vmaxvq_u32(gt)) {
+        vst1q_f32(&best[t], vbslq_f32(gt, v, b));
+        vst1q_s32(index + t, vbslq_s32(gt, cv, vld1q_s32(index + t)));
+      }
     }
   }
+  bad = vminvq_u32(fine) == 0;
+#endif
+  if (t4 < T)
+    for (int64_t c = 0; c < C; c++) {
+      const float* row = x + c * T;
+      for (int64_t t = t4; t < T; t++) {
+        bad |= !(fabsf(row[t]) <= 3.4e38f);
+        if (row[t] > best[t]) { best[t] = row[t]; index[t] = (int32_t)c; }
+      }
+    }
   if (bad) return false;
-  for (int64_t c = 0; c < C; c++) {
-    const float* row = x + c * T;
-    for (int64_t t = 0; t < T; t++)
-      if (row[t] > best[t] - 16.f) sum[t] += expf(row[t] - best[t]);
+  std::vector<char> read(T);
+  std::vector<int32_t> steps;
+  for (int64_t t = 0; t < T; t++)
+    if ((read[t] = index[t] != 0 && (t == 0 || index[t] != index[t - 1]))) steps.push_back((int32_t)t);
+#ifdef NPU_NEON
+  std::vector<int32_t> blocks;  // groups of 4 steps with a step to read, each with its threshold and which of its steps count
+  std::vector<float> limits;
+  std::vector<uint32_t> counts;
+  for (int64_t t = 0; t < t4; t += 4) {
+    uint32_t any = 0;
+    for (int k = 0; k < 4; k++) any |= read[t + k];
+    if (!any) continue;
+    blocks.push_back((int32_t)t);
+    for (int k = 0; k < 4; k++) { limits.push_back(best[t + k] - 16.f); counts.push_back(read[t + k] ? ~0u : 0u); }
   }
-  for (int64_t t = 0; t < T; t++) share[t] = index[t] != 0 && (t == 0 || index[t] != index[t - 1]) ? 1.f / sum[t] : 0.f;
+  for (int64_t c = 0; c < C && !blocks.empty(); c++) {
+    const float* row = x + c * T;
+    for (size_t k = 0; k < blocks.size(); k++) {
+      uint32x4_t m = vandq_u32(vcgtq_f32(vld1q_f32(row + blocks[k]), vld1q_f32(&limits[4 * k])), vld1q_u32(&counts[4 * k]));
+      if (!vmaxvq_u32(m)) continue;
+      for (int l = 0; l < 4; l++)
+        if (m[l]) { int64_t t = blocks[k] + l; sum[t] += expf(row[t] - best[t]); }
+    }
+  }
+#endif
+  bool rest = false;  // steps outside the groups of 4
+  for (int32_t t : steps) rest |= t >= t4;
+  for (int64_t c = 0; c < C && rest; c++) {
+    const float* row = x + c * T;
+    for (int32_t t : steps)
+      if (t >= t4 && row[t] > best[t] - 16.f) sum[t] += expf(row[t] - best[t]);
+  }
+  for (int64_t t = 0; t < T; t++) share[t] = read[t] ? 1.f / sum[t] : 0.f;
   return true;
 }
 
@@ -531,13 +646,15 @@ static double check_canary(Model& m, const char* when) {
   RunResult r;
   m.wait_read();
   run_model(m, m.canary.in.data(), m.canary.in.size(), r, true);
-  if (r.err.empty()) read_result(m, r, true);
+  OutLayout L = out_layout(m, false);
+  std::vector<uint8_t> out(L.total);
+  if (r.err.empty()) read_result(m, out.data(), L, true);
   if (!r.err.empty()) die(1, "canary of %s could not run: %s", m.name.c_str(), r.err.c_str());
   double worst = 1.0;
   for (size_t i = 0; i < m.outs.size(); i++) {
-    size_t n = r.out[i].size() / 4;
+    size_t n = L.len[i] / 4;
     if (m.canary.out[i].size() != n) die(2, "canary output %zu of %s has %zu floats, model gives %zu", i, m.name.c_str(), m.canary.out[i].size(), n);
-    double c = cosine((const float*)r.out[i].data(), m.canary.out[i].data(), n);
+    double c = cosine((const float*)(out.data() + L.off[i]), m.canary.out[i].data(), n);
     if (!(c == c)) c = -1;
     worst = std::min(worst, c);
   }
@@ -548,7 +665,8 @@ static double check_canary(Model& m, const char* when) {
 // ------------------------------------------------------------------------------------------------ job queue
 struct Job {
   Model* m = nullptr;
-  std::vector<uint8_t> in;
+  PooledBuf in;
+  size_t in_len = 0;
   RunResult res;
   double queued_ms = 0, wait_ms = 0;  // when it joined the queue; how long it then waited for the NPU
   std::mutex mu;
@@ -591,7 +709,7 @@ static void worker() {
     just_checked = false;
     j->m->wait_read();
     j->wait_ms = now_ms() - j->queued_ms;
-    run_model(*j->m, j->in.data(), j->in.size(), j->res);
+    run_model(*j->m, j->in.data(), j->in_len, j->res);
     if (j->res.err.empty()) j->m->hold();  // until the connection's thread has read it
     {
       std::lock_guard<std::mutex> l(j->mu);
@@ -643,22 +761,72 @@ static bool write_full(int fd, const void* buf, size_t n) {
   }
   return true;
 }
-static bool respond(int fd, bool ok, const std::string& err, double ms, const std::vector<OutSpec>* specs, const std::vector<std::vector<uint8_t>>* tensors, double wait_ms = 0) {
+// outputs: where each one is (`base` + L.off) and how long; in_shm: they are in the shared memory, so the header says where and no bytes follow
+static bool respond(int fd, bool ok, const std::string& err, double ms, const std::vector<OutSpec>* specs, const OutLayout* L = nullptr, const uint8_t* base = nullptr,
+                    bool in_shm = false, double wait_ms = 0) {
   std::string h = fmt("{\"ok\":%s,\"error\":", ok ? "true" : "false");
   h += err.empty() ? "null" : "\"" + jesc(err) + "\"";
   h += fmt(",\"ms\":%.3f,\"wait_ms\":%.3f,\"outputs\":[", ms, wait_ms);
   if (specs)
     for (size_t i = 0; i < specs->size(); i++) {
-      h += fmt("%s{\"name\":\"%s\",\"shape\":%s,\"dtype\":\"%s\"}", i ? "," : "", jesc((*specs)[i].name).c_str(), shape_str((*specs)[i].shape).c_str(), (*specs)[i].dtype);
+      h += fmt("%s{\"name\":\"%s\",\"shape\":%s,\"dtype\":\"%s\"", i ? "," : "", jesc((*specs)[i].name).c_str(), shape_str((*specs)[i].shape).c_str(), (*specs)[i].dtype);
+      if (in_shm) h += fmt(",\"offset\":%zu", L->off[i]);
+      h += "}";
     }
   h += "]}";
   uint32_t hl = (uint32_t)h.size();
   std::string buf((const char*)&hl, 4);
   buf += h;
   if (!write_full(fd, buf.data(), buf.size())) return false;
-  if (tensors)
-    for (auto& t : *tensors)
-      if (!write_full(fd, t.data(), t.size())) return false;
+  if (L && !in_shm)
+    for (size_t i = 0; i < L->off.size(); i++)
+      if (!write_full(fd, base + L->off[i], L->len[i])) return false;
+  return true;
+}
+
+// The first 4 bytes of a request, which may come with a file descriptor (the memory file of `_shm`).  Any others that come along are closed.
+static bool read_len(int fd, uint32_t* hl, int* got_fd) {
+  uint8_t* b = (uint8_t*)hl;
+  size_t got = 0;
+  while (got < 4) {
+    if (!wait_fd(fd, POLLIN, got == 0 ? -1 : 15000)) return false;
+    iovec iov{b + got, 4 - got};
+    alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof(int) * 4)];
+    msghdr mh{};
+    mh.msg_iov = &iov;
+    mh.msg_iovlen = 1;
+    mh.msg_control = cbuf;
+    mh.msg_controllen = sizeof cbuf;
+    ssize_t r = recvmsg(fd, &mh, MSG_CMSG_CLOEXEC);
+    if (r <= 0) { if (r < 0 && (errno == EINTR || errno == EAGAIN)) continue; return false; }
+    for (cmsghdr* c = CMSG_FIRSTHDR(&mh); c; c = CMSG_NXTHDR(&mh, c)) {
+      if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+      size_t k = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+      for (size_t i = 0; i < k; i++) {
+        int f = ((int*)CMSG_DATA(c))[i];
+        if (*got_fd < 0) *got_fd = f; else close(f);
+      }
+    }
+    got += r;
+  }
+  return true;
+}
+struct Fd {
+  int v = -1;
+  ~Fd() { if (v >= 0) close(v); }
+};
+// Maps a memory file that a client passed.  Only what the file really is counts: sealed against shrinking (else a client could cut it
+// short and the first access would be a SIGBUS), its size from fstat, a size of its own limits.
+static const size_t kShmMin = 16 << 10, kShmMax = 64u << 20;
+static bool map_shm(int fd, uint8_t** base, size_t* size, std::string& err) {
+  int seals = fcntl(fd, F_GET_SEALS);
+  if (seals < 0 || !(seals & F_SEAL_SHRINK)) { err = "the memory file cannot be sealed against shrinking"; return false; }
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (uint64_t)st.st_size < kShmMin || (uint64_t)st.st_size > kShmMax) { err = "the memory file has a size that is not accepted"; return false; }
+  void* p = mmap(nullptr, st.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (p == MAP_FAILED) { err = "the memory file cannot be mapped"; return false; }
+  *base = (uint8_t*)p;
+  *size = st.st_size;
   return true;
 }
 
@@ -667,9 +835,12 @@ static std::atomic<int> g_conns{0};
 
 static void handle_conn(int fd) {
   g_conns++;
+  uint8_t* shm = nullptr;  // the memory file of this connection, once the client has passed one
+  size_t shm_size = 0;
   for (;;) {
     uint32_t hl;
-    if (!read_full(fd, &hl, 4, true)) break;
+    Fd rfd;
+    if (!read_len(fd, &hl, &rfd.v)) break;
     if (hl > 65536) {
       if (hl > (16u << 20)) break;
       // read it (bounded) to learn how many tensor bytes follow, so the connection stays in step; if it does not parse, none are assumed
@@ -680,7 +851,7 @@ static void handle_conn(int fd) {
       if (parse_json(big.data(), big.size(), bh) && bh.t == Json::OBJ && bh.get("inputs") && bh.get("inputs")->t == Json::ARR) {
         for (auto& e : bh.get("inputs")->a) {
           const Json* sh = e.get("shape");
-          if (!sh || sh->t != Json::ARR) { follow = 0; break; }
+          if (!sh || sh->t != Json::ARR || e.get("offset")) { follow = 0; break; }  // in shared memory: no bytes follow
           uint64_t n = 4;
           for (auto& d : sh->a) n *= (d.n > 0 && d.n < 1e9) ? (uint64_t)d.n : 0;
           follow += n;
@@ -688,20 +859,28 @@ static void handle_conn(int fd) {
         if (follow > kMaxRequestBytes) follow = 0;
       }
       if (follow && !skip_bytes(fd, follow)) break;
-      if (!respond(fd, false, fmt("header of %u bytes is over the 64 KiB limit", hl), 0, nullptr, nullptr)) break;
+      if (!respond(fd, false, fmt("header of %u bytes is over the 64 KiB limit", hl), 0, nullptr)) break;
       continue;
     }
     std::vector<char> hb(hl);
     if (hl && !read_full(fd, hb.data(), hl)) break;
     Json h;
-    if (!parse_json(hb.data(), hb.size(), h) || h.t != Json::OBJ) { respond(fd, false, "header is not a JSON object", 0, nullptr, nullptr); break; }
+    if (!parse_json(hb.data(), hb.size(), h) || h.t != Json::OBJ) { respond(fd, false, "header is not a JSON object", 0, nullptr); break; }
     const Json* jm = h.get("model");
     const Json* ji = h.get("inputs");
-    if (!jm || jm->t != Json::STR) { respond(fd, false, "header has no model name", 0, nullptr, nullptr); break; }
-    struct In { std::vector<int64_t> shape; bool i32, u8; Norm norm; };
+    if (!jm || jm->t != Json::STR) { respond(fd, false, "header has no model name", 0, nullptr); break; }
+    if (jm->s == "_shm") {  // the client passes a memory file for this connection; a refusal leaves it on the socket transfer
+      std::string err;
+      if (shm) err = "this connection has a memory file already";
+      else if (rfd.v < 0) err = "no memory file came with the request";
+      else map_shm(rfd.v, &shm, &shm_size, err);
+      if (!respond(fd, err.empty(), err, 0, nullptr)) break;
+      continue;
+    }
+    struct In { std::vector<int64_t> shape; bool i32, u8; Norm norm; bool in_shm = false; uint64_t off = 0; };
     std::vector<In> ins;
-    uint64_t total = 0;
-    bool bad = false;
+    uint64_t total = 0;      // bytes that follow on the socket
+    bool bad = false, mixed = false;
     if (ji) {
       if (ji->t != Json::ARR) bad = true;
       else
@@ -728,43 +907,74 @@ static void handle_conn(int fd) {
             if (el > kMaxRequestBytes) { bad = true; break; }
           }
           if (bad) break;
-          total += in.u8 ? el : el * 4;
+          uint64_t bytes = in.u8 ? el : el * 4;
+          if (const Json* jo = e.get("offset")) {  // in the memory file: where, checked against the mapping's real size
+            if (jo->t != Json::NUM || jo->n < 0 || jo->n > 1e9 || jo->n != floor(jo->n) || (uint64_t)jo->n % 4) { bad = true; break; }
+            in.in_shm = true;
+            in.off = (uint64_t)jo->n;
+            if (!shm || in.off > shm_size || bytes > shm_size - in.off) { bad = true; break; }
+          } else total += bytes;
           if (total > kMaxRequestBytes) { bad = true; break; }
           ins.push_back(in);
         }
+      if (!bad && !ins.empty())
+        for (auto& e : ins) if (e.in_shm != ins[0].in_shm) { mixed = true; bad = true; }  // all or none
     }
-    if (bad) { respond(fd, false, "malformed or oversized inputs description; closing", 0, nullptr, nullptr); break; }
-    std::vector<uint8_t> data(total);
-    if (total && !read_full(fd, data.data(), total)) break;  // tensor bytes did not arrive: close
+    if (bad) {
+      bool in_shm_mode = !mixed && ji && ji->t == Json::ARR && !ji->a.empty() && ji->a[0].get("offset");
+      if (in_shm_mode) {  // nothing follows on the socket, so the connection stays in step
+        if (!respond(fd, false, shm ? "the inputs do not fit the memory file" : "no memory file on this connection", 0, nullptr)) break;
+        continue;
+      }
+      respond(fd, false, "malformed or oversized inputs description; closing", 0, nullptr);
+      break;
+    }
+    PooledBuf raw;  // what came on the socket
+    if (total) {
+      raw = PooledBuf(total);
+      if (!read_full(fd, raw.data(), total)) break;  // tensor bytes did not arrive: close
+    }
     const std::string& name = jm->s;
     if (name == "_health") {
-      if (g_ready) { if (!respond(fd, true, "", 0, nullptr, nullptr)) break; }
-      else if (!respond(fd, false, "not ready: " + g_not_ready_reason, 0, nullptr, nullptr)) break;
+      if (g_ready) { if (!respond(fd, true, "", 0, nullptr)) break; }
+      else if (!respond(fd, false, "not ready: " + g_not_ready_reason, 0, nullptr)) break;
       continue;
     }
     auto it = g_by_name.find(name);
-    if (it == g_by_name.end()) { if (!respond(fd, false, "unknown model '" + name + "'", 0, nullptr, nullptr)) break; continue; }
+    if (it == g_by_name.end()) { if (!respond(fd, false, "unknown model '" + name + "'", 0, nullptr)) break; continue; }
     Model* m = it->second;
-    if (!g_ready) { if (!respond(fd, false, "not ready: " + g_not_ready_reason, 0, nullptr, nullptr)) break; continue; }
-    if (ins.size() != 1) { if (!respond(fd, false, fmt("model %s takes 1 input, got %zu", name.c_str(), ins.size()), 0, nullptr, nullptr)) break; continue; }
+    if (!g_ready) { if (!respond(fd, false, "not ready: " + g_not_ready_reason, 0, nullptr)) break; continue; }
+    if (ins.size() != 1) { if (!respond(fd, false, fmt("model %s takes 1 input, got %zu", name.c_str(), ins.size()), 0, nullptr)) break; continue; }
     if (ins[0].i32 != m->in_i32 || ins[0].shape != m->in_shape) {
       if (!respond(fd, false, fmt("wrong input for %s: got %s %s, expected %s %s", name.c_str(), ins[0].i32 ? "i32" : ins[0].u8 ? "u8" : "f32", shape_str(ins[0].shape).c_str(), m->in_i32 ? "i32" : "f32",
-                                  shape_str(m->in_shape).c_str()), 0, nullptr, nullptr))
+                                  shape_str(m->in_shape).c_str()), 0, nullptr))
         break;
       continue;
     }
+    // the input as the model takes it, in memory of our own: from the socket's bytes or straight from the memory file
+    const uint8_t* src = ins[0].in_shm ? shm + ins[0].off : raw.data();
+    PooledBuf in;
+    size_t in_len;
     if (ins[0].u8) {  // on this connection's thread, so the NPU does not wait for it
-      if (m->in_shape.size() != 4 || m->in_shape[0] != 1 || m->in_shape[3] != 3) { if (!respond(fd, false, name + " takes no picture", 0, nullptr, nullptr)) break; continue; }
-      std::vector<uint8_t> f(data.size() * 4);
-      bytes_to_float(data.data(), m->in_shape[1], m->in_shape[2], ins[0].norm, (float*)f.data());
-      data = std::move(f);
+      if (m->in_shape.size() != 4 || m->in_shape[0] != 1 || m->in_shape[3] != 3) { if (!respond(fd, false, name + " takes no picture", 0, nullptr)) break; continue; }
+      in_len = (size_t)prod(m->in_shape) * 4;
+      in = PooledBuf(in_len);
+      bytes_to_float(src, m->in_shape[1], m->in_shape[2], ins[0].norm, (float*)in.data());
+    } else {
+      in_len = (size_t)prod(m->in_shape) * 4;
+      if (ins[0].in_shm) { in = PooledBuf(in_len); memcpy(in.data(), src, in_len); }
+      else in = std::move(raw);
     }
-    std::vector<OutSpec> best;
+    bool ctc = false;
     if (const Json* jr = h.get("reduce")) {  // optional; a request without it gets every output in full
       if (jr->t != Json::STR || jr->s != "ctc" || m->outs.size() != 1 || !m->outs[0].transpose_ct) {
-        if (!respond(fd, false, "this reduce is not available for " + name, 0, nullptr, nullptr)) break;
+        if (!respond(fd, false, "this reduce is not available for " + name, 0, nullptr)) break;
         continue;
       }
+      ctc = true;
+    }
+    std::vector<OutSpec> best;
+    if (ctc) {
       best.resize(2);
       best[0].name = "ctc_indices"; best[0].dtype = "i32";
       best[1].name = "ctc_confidence";
@@ -772,7 +982,8 @@ static void handle_conn(int fd) {
     }
     Job job;
     job.m = m;
-    job.in = std::move(data);
+    job.in = std::move(in);
+    job.in_len = in_len;
     job.queued_ms = now_ms();
     {
       std::lock_guard<std::mutex> l(g_q_mu);
@@ -783,15 +994,22 @@ static void handle_conn(int fd) {
       std::unique_lock<std::mutex> l(job.mu);
       job.cv.wait(l, [&] { return job.done; });
     }
-    if (job.res.err.empty()) {
-      read_result(*m, job.res, false, !best.empty());
-      m->release();
-    }
+    job.in = PooledBuf();  // not needed any more
     bool ok;
-    if (!job.res.err.empty()) ok = respond(fd, false, job.res.err, 0, nullptr, nullptr);
-    else ok = respond(fd, true, "", job.res.ms, !best.empty() ? &best : &m->outs, &job.res.out, job.wait_ms);
+    if (!job.res.err.empty()) ok = respond(fd, false, job.res.err, 0, nullptr);
+    else {
+      OutLayout L = out_layout(*m, ctc);
+      bool to_shm = shm && L.total <= shm_size;
+      PooledBuf out;
+      uint8_t* dst = shm;
+      if (!to_shm) { out = PooledBuf(L.total); dst = out.data(); }
+      read_result(*m, dst, L, false, ctc);
+      m->release();
+      ok = respond(fd, true, "", job.res.ms, ctc ? &best : &m->outs, &L, dst, to_shm, job.wait_ms);
+    }
     if (!ok) break;
   }
+  if (shm) munmap(shm, shm_size);
   close(fd);
   g_conns--;
 }

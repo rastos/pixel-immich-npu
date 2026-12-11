@@ -9,6 +9,10 @@ Protocol (the real server's, unchanged): little-endian; request = u32 header_len
 connection.  A wrong shape, an unknown model or a header over 64 KiB answers ok=false and the connection stays
 usable; tensor bytes that cannot be what the model takes close the connection.
 
+Shared memory (Unix sockets only): {"model": "_shm"} with a memory file (memfd sealed against shrinking) passed as SCM_RIGHTS maps
+it for the connection; inputs with "offset" are then read from it, and the outputs of every answer that fit are written into it, each
+starting on a multiple of 16 from 0, with "offset" in their description instead of bytes after the header.
+
 Models: face_det, face_rec and the OCR detectors/readers run the real ONNX files when they are found
 (FAKE_NPU_ONNX, default $NPU_WORK/dl_onnx); clip_visual and clip_textual give a deterministic
 pseudo-embedding of their input, because the SigLIP2 weights are not needed to test the service around them.
@@ -21,9 +25,11 @@ In a test: `with FakeNpu() as npu: ... npu.address` (tcp:127.0.0.1:PORT), and se
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import math
+import mmap
 import os
 import socket
 import struct
@@ -96,6 +102,9 @@ class FakeNpu:
         self.delay = 0.0
         self.wait_ms = 0.0  # what it says each request waited for the NPU
         self.log: list[tuple[str, list[list[int]]]] = []  # model and input shapes, for tests
+        self.shm_enabled = True  # False: refuse the memory file, as an older server does
+        self.shm_requests = 0  # requests whose inputs came through shared memory
+        self.shm_answers = 0  # answers whose outputs went through it
         self.connections = 0
         self.in_flight = 0
         self.peak = 0
@@ -151,6 +160,23 @@ class FakeNpu:
     # -- protocol --------------------------------------------------------------------------------------------------
 
     @staticmethod
+    def _read_prefix(conn: socket.socket) -> tuple[bytes | None, list[int]]:
+        """The 4 length bytes of a request, and the descriptors that came with them."""
+        data, fds = b"", []
+        while len(data) < 4:
+            if conn.family == socket.AF_UNIX:
+                chunk, got, _, _ = socket.recv_fds(conn, 4 - len(data), 4)
+                fds += got
+            else:
+                chunk = conn.recv(4 - len(data))
+            if not chunk:
+                for fd in fds:
+                    os.close(fd)
+                return None, []
+            data += chunk
+        return data, fds
+
+    @staticmethod
     def _read(conn: socket.socket, size: int) -> bytes | None:
         chunks, got = [], 0
         while got < size:
@@ -161,7 +187,18 @@ class FakeNpu:
             got += len(data)
         return b"".join(chunks)
 
-    def _reply(self, conn: socket.socket, ok: bool, error: str | None, ms: float, outputs: list[np.ndarray]) -> None:
+    def _reply(
+        self, conn: socket.socket, ok: bool, error: str | None, ms: float, outputs: list[np.ndarray], mem: mmap.mmap | None = None
+    ) -> None:
+        blobs = [a.astype("<f4" if a.dtype.kind == "f" else "<i4").tobytes() for a in outputs]
+        places: list[int] | None = None
+        if mem is not None and sum((len(b) + 15) // 16 * 16 for b in blobs) <= len(mem):
+            places, at = [], 0
+            for blob in blobs:
+                places.append(at)
+                mem[at : at + len(blob)] = blob
+                at += (len(blob) + 15) // 16 * 16
+            self.shm_answers += bool(blobs)
         header = json.dumps(
             {
                 "ok": ok,
@@ -170,16 +207,18 @@ class FakeNpu:
                 "wait_ms": self.wait_ms,
                 "outputs": [
                     {"name": f"out{i}", "shape": list(a.shape), "dtype": "f32" if a.dtype == np.float32 else "i32"}
+                    | ({} if places is None else {"offset": places[i]})
                     for i, a in enumerate(outputs)
                 ],
             }
         ).encode()
-        conn.sendall(struct.pack("<I", len(header)) + header + b"".join(a.astype("<f4" if a.dtype.kind == "f" else "<i4").tobytes() for a in outputs))
+        conn.sendall(struct.pack("<I", len(header)) + header + (b"" if places is not None else b"".join(blobs)))
 
     def _serve(self, conn: socket.socket) -> None:
+        mem: mmap.mmap | None = None
         try:
             while not self._stop.is_set():
-                prefix = self._read(conn, 4)
+                prefix, fds = self._read_prefix(conn)
                 if prefix is None:
                     return
                 (header_len,) = struct.unpack("<I", prefix)
@@ -197,18 +236,30 @@ class FakeNpu:
                     return
                 try:
                     request = json.loads(raw)
+                    if request["model"] == "_shm":
+                        mem = self._map(fds, mem)
+                        self._reply(conn, mem is not None, None if mem is not None else "no shared memory", 0.0, [])
+                        for fd in fds:
+                            os.close(fd)
+                        continue
                     model, specs = request["model"], request["inputs"]
                     shapes = [[int(n) for n in s["shape"]] for s in specs]
                     dtypes = [DTYPES[s["dtype"]] for s in specs]
                     sizes = [math.prod(shape) * dt.itemsize for shape, dt in zip(shapes, dtypes)]
                     if any(n < 0 for shape in shapes for n in shape) or sum(sizes) > MAX_TENSOR:
                         return  # cannot be what any model takes: close
+                    offsets = [s.get("offset") for s in specs]
+                    if any(o is not None for o in offsets):
+                        if mem is None or any(not isinstance(o, int) or o < 0 or o + n > len(mem) for o, n in zip(offsets, sizes)):
+                            self._reply(conn, False, "the inputs do not fit the memory file", 0.0, [])
+                            continue
+                        self.shm_requests += 1
                 except (ValueError, KeyError, TypeError):
                     self._reply(conn, False, "header is not a valid request", 0.0, [])
                     continue
                 tensors = []
-                for shape, dt, size in zip(shapes, dtypes, sizes):
-                    body = self._read(conn, size)
+                for shape, dt, size, off in zip(shapes, dtypes, sizes, offsets):
+                    body = bytes(mem[off : off + size]) if off is not None else self._read(conn, size)
                     if body is None:
                         return
                     tensors.append(np.frombuffer(body, dtype=dt).reshape(shape))
@@ -246,7 +297,7 @@ class FakeNpu:
                                  "dtype": "f32" if outputs[0].dtype.kind == "f" else "i32"}]}).encode()
                             conn.sendall(struct.pack("<I", len(header)) + header + outputs[0].tobytes()[: outputs[0].nbytes // 2])
                             return
-                    self._reply(conn, True, None, (time.perf_counter() - started) * 1000, outputs)
+                    self._reply(conn, True, None, (time.perf_counter() - started) * 1000, outputs, mem)
                 finally:
                     with self._mutex:
                         self.in_flight -= 1
@@ -257,6 +308,18 @@ class FakeNpu:
                 conn.close()
             except OSError:
                 pass
+
+    def _map(self, fds: list[int], mem: mmap.mmap | None) -> mmap.mmap | None:
+        """The memory file of a connection, if it is acceptable: a memfd sealed against shrinking."""
+        if not self.shm_enabled or mem is not None or len(fds) != 1:
+            return mem
+        try:
+            # 1034 is F_GET_SEALS and 2 is F_SEAL_SHRINK: Python's fcntl has no names for them before 3.14
+            if not fcntl.fcntl(fds[0], 1034) & 2 or not 16384 <= os.fstat(fds[0]).st_size <= 64 << 20:
+                return mem
+            return mmap.mmap(fds[0], os.fstat(fds[0]).st_size)
+        except OSError:
+            return mem
 
     @staticmethod
     def numbers(picture: np.ndarray, norm: dict[str, Any]) -> np.ndarray:

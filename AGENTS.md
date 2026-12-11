@@ -43,5 +43,9 @@ Port 3003 has no login: LAN only, never forward it.
 - Use FP32 files (FP16 ones need more RAM). Never copy the compile cache between folders; it is rejected.
 - INT8 was too inaccurate for faces and OCR.
 - Pictures reach `npu_server` as bytes; `norm` in `npu_session.py` must give bit for bit Immich's own numbers (a test checks it).
+- Results must stay bit for bit the same when code outside the NPU changes. `fastresize.py` compares the first picture of each size with Pillow and leaves that size to Pillow if a byte differs (a warning in the log).
+- Tensors go through a memory file per connection (`_shm` in `npu_server.cc`); without it, over the socket. `MACHINE_LEARNING_NPU_SHM=0` turns it off.
+- `decoded.py` shares one opened picture between requests: nothing may change it. `/status` shows how many were reused.
+- Compare versions by switching back and forth: under load the NPU itself gets up to 17% slower, so "before, then after" misleads.
 - A model's result stays in its own memory until read (`hold`/`release` in `npu_server.cc`): never let it run again before that, or requests get each other's results.
 - `/status` milliseconds include waiting. Judge speed by work, or by pictures per minute.

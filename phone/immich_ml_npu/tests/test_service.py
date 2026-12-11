@@ -596,7 +596,7 @@ class TestStatus:
                 if len(word) > 5:
                     assert word not in shown
         assert set(json.loads(data)) == {
-            "npu", "now", "started", "last_request", "last_request_seconds_ago", "tasks", "recent",
+            "npu", "now", "started", "last_request", "last_request_seconds_ago", "pictures", "tasks", "recent",
         }
 
     def test_a_day_that_ends_resets_today(self, monkeypatch):

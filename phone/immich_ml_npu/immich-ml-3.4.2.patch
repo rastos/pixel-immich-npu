@@ -1,5 +1,5 @@
 diff --git a/immich_ml/main.py b/immich_ml/main.py
-index 68c7e01..7909066 100644
+index 68c7e01..865374f 100644
 --- a/immich_ml/main.py
 +++ b/immich_ml/main.py
 @@ -3,7 +3,6 @@ import gc
@@ -20,7 +20,7 @@ index 68c7e01..7909066 100644
  from .config import PreloadModelData, log, settings
  from .models.base import InferenceEntry
  from .models.cache import ModelCache
-+from . import status
++from . import decoded as pictures, status
 +from .timing import ThreadPoolExecutor
  from .pipeline import Clip, FacialRecognition, Ocr, PipelineRequest, Slot
  from .schemas import (
@@ -33,7 +33,7 @@ index 68c7e01..7909066 100644
  
  
  @app.get("/")
-@@ -159,10 +162,12 @@ async def root() -> ORJSONResponse:
+@@ -159,17 +162,19 @@ async def root() -> ORJSONResponse:
  
  @app.get("/ping")
  def ping() -> PlainTextResponse:
@@ -47,6 +47,14 @@ index 68c7e01..7909066 100644
  async def predict(
      entries: list[InferenceEntry[Any]] = Depends(get_entries),
      image: bytes | None = File(default=None),
+     text: str | None = Form(default=None),
+ ) -> Any:
+     if image is not None:
+-        decoded = await run(lambda: decode_pil(image))
++        decoded = await pictures.open_once(image, lambda: run(lambda: decode_pil(image)))
+         if decoded.width == 0 or decoded.height == 0:
+             raise HTTPException(400, "Image has zero width or height")
+         inputs: Image | str = decoded
 @@ -230,7 +235,7 @@ async def attempt[O: Options, R](
          try:
              return func()
@@ -104,11 +112,58 @@ index 66dc102..1754003 100644
          if rknn.is_available:
              return ModelFormat.RKNN
          elif immich_ml.sessions.ann.loader.is_available and settings.ann:
+diff --git a/immich_ml/models/clip/visual.py b/immich_ml/models/clip/visual.py
+index c4774b7..95c337b 100644
+--- a/immich_ml/models/clip/visual.py
++++ b/immich_ml/models/clip/visual.py
+@@ -8,6 +8,7 @@ import numpy as np
+ from numpy.typing import NDArray
+ from PIL import Image
+ 
++from immich_ml import fastresize
+ from immich_ml.config import log
+ from immich_ml.models.base import InferenceModel
+ from immich_ml.models.transforms import (
+@@ -73,6 +74,8 @@ class OpenClipVisualEncoder(BaseCLIPVisualEncoder):
+         return super()._load()
+ 
+     def transform(self, session: ModelGraph, image: Image.Image) -> ModelInput:
++        if session.normalizes_input and self.preprocess_cfg.get("resize_mode") == "squash" and image.mode == "RGB":
++            return {"image": fastresize.resize(image, self.size, self.size, self.resampling)[None]}
+         image = self._resize(image)
+         if session.normalizes_input:
+             rgb: NDArray[np.uint8] = np.asarray(image if image.mode == "RGB" else image.convert("RGB"))
 diff --git a/immich_ml/models/ocr/detection.py b/immich_ml/models/ocr/detection.py
-index 5c93210..d3cf5d6 100644
+index 5c93210..483c8dd 100644
 --- a/immich_ml/models/ocr/detection.py
 +++ b/immich_ml/models/ocr/detection.py
-@@ -79,6 +79,9 @@ class TextDetector(TextModel[TextDetectionOptions]):
+@@ -7,6 +7,7 @@ from immich_model.constants import ocr_canvases
+ from numpy.typing import NDArray
+ from PIL import Image
+ 
++from immich_ml import fastresize
+ from immich_ml.models.transforms import widen
+ from immich_ml.schemas import ModelGraph, ModelTask, ModelType, Shape, TextDetectionOptions
+ from immich_ml.sessions.policy import ShapePolicy
+@@ -68,10 +69,13 @@ class TextDetector(TextModel[TextDetectionOptions]):
+         scale = min(canvas[0] / content_h, canvas[1] / content_w, 1.0)
+         content_h = min(max(self._round32(content_h * scale), 32), canvas[0])
+         content_w = min(max(self._round32(content_w * scale), 32), canvas[1])
+-        resized = img.resize((content_w, content_h), resample=Image.Resampling.LANCZOS)
+-        if resized.mode != "RGB":
+-            resized = resized.convert("RGB")
+-        array = np.asarray(resized)
++        if session.normalizes_input and img.mode == "RGB":
++            array = fastresize.resize(img, content_w, content_h, Image.Resampling.LANCZOS)
++        else:
++            resized = img.resize((content_w, content_h), resample=Image.Resampling.LANCZOS)
++            if resized.mode != "RGB":
++                resized = resized.convert("RGB")
++            array = np.asarray(resized)
+         content = (content_h, content_w)
+         height, width = canvas
+         if session.normalizes_input:
+@@ -79,6 +83,9 @@ class TextDetector(TextModel[TextDetectionOptions]):
                  return session, array[None], content
              image = np.zeros((1, height, width, 3), dtype=np.uint8)  # what is left of the canvas stays black
              image[0, :content_h, :content_w] = array

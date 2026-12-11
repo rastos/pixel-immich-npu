@@ -76,7 +76,16 @@ class Stats:
     tasks: dict[str, TaskStats] = field(default_factory=lambda: {task: TaskStats() for task in TASKS})
     recent: deque[Recent] = field(default_factory=lambda: deque(maxlen=RECENT))
     last_at: float | None = None
+    opened: int = 0  # pictures opened (decoded)
+    reused: int = 0  # requests that took a picture another request had opened
     lock: Lock = field(default_factory=Lock)
+
+    def picture(self, reused: bool) -> None:
+        with self.lock:
+            if reused:
+                self.reused += 1
+            else:
+                self.opened += 1
 
     def record(self, tasks: list[str], seconds: float, ok: bool, ip: str, error: str = "",
                wait_ms: float = 0.0, npu_ms: float = 0.0) -> None:
@@ -129,11 +138,13 @@ class Stats:
                 for r in self.recent
             ]
             last_at = self.last_at
+            pictures = {"opened": self.opened, "reused": self.reused}
         return {
             "now": _stamp(now),
             "started": _stamp(self.started),
             "last_request": None if last_at is None else _stamp(last_at),
             "last_request_seconds_ago": None if last_at is None else round(now - last_at, 1),
+            "pictures": pictures,
             "tasks": tasks,
             "recent": recent,
         }
@@ -236,6 +247,8 @@ th{{font-size:12px;color:#57606a}} .bad td{{color:#cf222e}} small{{color:#57606a
 <p>NPU: <span class="npu">{html.escape(npu['text'])}</span>{reason}</p>
 <p>Last request: {_cell(data['last_request'])} ({_ago(data['last_request_seconds_ago'])})<br>
 <small>Service started {html.escape(data['started'])}; counters are since then. Now {html.escape(data['now'])}.</small></p>
+<p>Pictures: {data['pictures']['opened']} opened, {data['pictures']['reused']} reused
+<small>(a picture that search, faces and OCR all ask for is opened once)</small></p>
 <h2>By task</h2>
 <table><tr><th>Task</th><th>Requests</th><th>Today</th><th>Last ms</th><th>Average ms</th><th>of it waiting</th><th>of it work</th><th>work on the NPU</th><th>Errors</th></tr>{rows}</table>
 <h2>Last {RECENT} requests</h2>
