@@ -12,7 +12,7 @@ Goal: Immich's ML on a Pixel 7 Pro NPU. Ask the owner for `<PHONE_IP>` and SSH a
 
 ## Steps
 
-1. PC: `python -m venv .venv`, activate it, `pip install -r requirements.txt`, `bash tools/build_all.sh`. Downloads are hash-checked.
+1. PC: `python -m venv .venv`, activate it, `pip install -r requirements.txt`, `pip install --no-deps onnx2tf==2.6.9` (it pins another numpy), `bash tools/build_all.sh`. Downloads are hash-checked.
    `models.sha256` lists the reference build; different hashes are fine if step 3 passes.
 2. Copy: `ssh -p 8022 <PHONE_IP> mkdir -p npu`, then `scp -P 8022 -r work/phone/* <PHONE_IP>:npu/`
 3. Phone: `bash ~/npu/deploy.sh`. It must end in `READY`: 17 models on the NPU, each matching the original's output (cosine >= 0.999).
